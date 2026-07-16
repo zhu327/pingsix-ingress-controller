@@ -24,8 +24,8 @@ const (
 	AnnotationsPrefix = "k8s.apisix.apache.org/"
 
 	// Supported annotations
-	AnnotationsUseRegex         = AnnotationsPrefix + "use-regex"        // pingsix not support
-	AnnotationsEnableWebSocket  = AnnotationsPrefix + "enable-websocket" // pingsix not support
+	AnnotationsUseRegex         = AnnotationsPrefix + "use-regex"
+	AnnotationsEnableWebSocket  = AnnotationsPrefix + "enable-websocket"
 	AnnotationsPluginConfigName = AnnotationsPrefix + "plugin-config-name"
 	AnnotationsUpstreamScheme   = AnnotationsPrefix + "upstream-scheme"
 
@@ -62,14 +62,14 @@ const (
 	// response-rewrite plugin
 	AnnotationsEnableResponseRewrite       = AnnotationsPrefix + "enable-response-rewrite"
 	AnnotationsResponseRewriteStatusCode   = AnnotationsPrefix + "response-rewrite-status-code"
-	AnnotationsResponseRewriteBody         = AnnotationsPrefix + "response-rewrite-body"        // pingsix not support
-	AnnotationsResponseRewriteBodyBase64   = AnnotationsPrefix + "response-rewrite-body-base64" // pingsix not support
+	AnnotationsResponseRewriteBody         = AnnotationsPrefix + "response-rewrite-body"
+	AnnotationsResponseRewriteBodyBase64   = AnnotationsPrefix + "response-rewrite-body-base64"
 	AnnotationsResponseRewriteHeaderAdd    = AnnotationsPrefix + "response-rewrite-add-header"
 	AnnotationsResponseRewriteHeaderSet    = AnnotationsPrefix + "response-rewrite-set-header"
 	AnnotationsResponseRewriteHeaderRemove = AnnotationsPrefix + "response-rewrite-remove-header"
 
 	// forward-auth plugin
-	AnnotationsForwardAuthURI             = AnnotationsPrefix + "auth-uri" // pingsix not support
+	AnnotationsForwardAuthURI             = AnnotationsPrefix + "auth-uri"
 	AnnotationsForwardAuthSSLVerify       = AnnotationsPrefix + "auth-ssl-verify"
 	AnnotationsForwardAuthRequestHeaders  = AnnotationsPrefix + "auth-request-headers"
 	AnnotationsForwardAuthUpstreamHeaders = AnnotationsPrefix + "auth-upstream-headers"
@@ -80,7 +80,7 @@ const (
 	AnnotationsBlocklistSourceRange = AnnotationsPrefix + "blocklist-source-range"
 
 	// http-method plugin
-	AnnotationsHttpAllowMethods = AnnotationsPrefix + "http-allow-methods" // pingsix not support
+	AnnotationsHttpAllowMethods = AnnotationsPrefix + "http-allow-methods"
 	AnnotationsHttpBlockMethods = AnnotationsPrefix + "http-block-methods"
 
 	// key-auth plugin and basic-auth plugin

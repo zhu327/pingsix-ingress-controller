@@ -51,11 +51,11 @@ func (t *Translator) fillPluginsFromHTTPRouteFilters(
 			t.fillPluginFromHTTPRequestHeaderFilter(plugins, filter.RequestHeaderModifier)
 		case gatewayv1.HTTPRouteFilterRequestRedirect:
 			t.fillPluginFromHTTPRequestRedirectFilter(plugins, filter.RequestRedirect)
-		case gatewayv1.HTTPRouteFilterRequestMirror: // TODO: pingsix do not support
+		case gatewayv1.HTTPRouteFilterRequestMirror:
 			t.fillPluginFromHTTPRequestMirrorFilter(plugins, namespace, filter.RequestMirror, apiv2.SchemeHTTP)
-		case gatewayv1.HTTPRouteFilterURLRewrite: // TODO: pingsix do not support
+		case gatewayv1.HTTPRouteFilterURLRewrite:
 			t.fillPluginFromURLRewriteFilter(plugins, filter.URLRewrite, matches)
-		case gatewayv1.HTTPRouteFilterResponseHeaderModifier: // TODO: pingsix do not support
+		case gatewayv1.HTTPRouteFilterResponseHeaderModifier:
 			t.fillPluginFromHTTPResponseHeaderFilter(plugins, filter.ResponseHeaderModifier)
 		case gatewayv1.HTTPRouteFilterExtensionRef:
 			t.fillPluginFromExtensionRef(plugins, namespace, filter.ExtensionRef, tctx)
@@ -645,7 +645,7 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 				if service.Plugins == nil {
 					service.Plugins = make(map[string]any)
 				}
-				service.Plugins["traffic-split"] = &adctypes.TrafficSplitConfig{ // TODO: pingsix do not support traffic-split
+				service.Plugins["traffic-split"] = &adctypes.TrafficSplitConfig{
 					Rules: []adctypes.TrafficSplitConfigRule{
 						{
 							WeightedUpstreams: weightedUpstreams,
@@ -667,7 +667,6 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 			}
 		}
 
-		// TODO: pingsix plugin part support
 		t.fillPluginsFromHTTPRouteFilters(service.Plugins, httpRoute.GetNamespace(), rule.Filters, rule.Matches, tctx)
 
 		matches := rule.Matches
@@ -703,7 +702,7 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 
 			routes = append(routes, route)
 		}
-		t.fillHTTPRoutePoliciesForHTTPRoute(tctx, routes, rule) // TODO: pingsix do not support
+		t.fillHTTPRoutePoliciesForHTTPRoute(tctx, routes, rule)
 		service.Routes = routes
 
 		result.Services = append(result.Services, service)
@@ -728,7 +727,7 @@ func (t *Translator) translateGatewayHTTPRouteMatch(match *gatewayv1.HTTPRouteMa
 			} else {
 				route.Uris = append(route.Uris, pathValue+"/{*p}")
 			}
-		case gatewayv1.PathMatchRegularExpression: // TODO: pingsix do not support
+		case gatewayv1.PathMatchRegularExpression:
 			var this []adctypes.StringOrSlice
 			this = append(this, adctypes.StringOrSlice{
 				StrVal: "uri",
@@ -751,7 +750,7 @@ func (t *Translator) translateGatewayHTTPRouteMatch(match *gatewayv1.HTTPRouteMa
 		route.Uris = []string{"/", "/{*p}"}
 	}
 
-	if len(match.Headers) > 0 { // TODO: pingsix do not support
+	if len(match.Headers) > 0 {
 		for _, header := range match.Headers {
 			this, err := t.translateHTTPRouteHeaderMatchToVars(header)
 			if err != nil {
@@ -761,7 +760,7 @@ func (t *Translator) translateGatewayHTTPRouteMatch(match *gatewayv1.HTTPRouteMa
 		}
 	}
 
-	if len(match.QueryParams) > 0 { // TODO: pingsix do not support
+	if len(match.QueryParams) > 0 {
 		for _, query := range match.QueryParams {
 			var this []adctypes.StringOrSlice
 			this = append(this, adctypes.StringOrSlice{

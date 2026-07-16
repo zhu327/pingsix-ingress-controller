@@ -20,6 +20,8 @@ package manager
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
+	"net/http"
 	"os"
 
 	"github.com/go-logr/logr"
@@ -248,6 +250,16 @@ func Run(ctx context.Context, logger logr.Logger) error {
 	setupLog.Info("setting up ready checks")
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
+		return err
+	}
+	// Add provider-specific health check (e.g., etcd adapter connectivity in pingsix mode)
+	if err := mgr.AddReadyzCheck("provider", func(_ *http.Request) error {
+		if !provider.Healthy() {
+			return fmt.Errorf("provider is not healthy")
+		}
+		return nil
+	}); err != nil {
+		setupLog.Error(err, "unable to set up provider ready check")
 		return err
 	}
 

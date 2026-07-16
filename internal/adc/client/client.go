@@ -36,6 +36,18 @@ import (
 	pkgmetrics "github.com/apache/apisix-ingress-controller/pkg/metrics"
 )
 
+// DirectExecutor is an optional interface that ADCExecutor implementations
+// can satisfy to bypass file I/O and pass resources directly in memory.
+type DirectExecutor interface {
+	ExecuteDirect(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error
+}
+
+// ClosableExecutor is an optional interface for executors that need cleanup.
+type ClosableExecutor interface {
+	Close(ctx context.Context) error
+	Healthy() bool
+}
+
 type Client struct {
 	syncMu sync.RWMutex
 	mu     sync.Mutex
@@ -65,7 +77,11 @@ func New(log logr.Logger, defaultMode string, timeout time.Duration) (*Client, e
 	var executor ADCExecutor
 	// support pingsix mode
 	if defaultMode == "pingsix" {
-		executor = NewKindExecutor(log)
+		kindExec, err := NewKindExecutor(log)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create kind executor: %w", err)
+		}
+		executor = kindExec
 	} else {
 		executor = NewHTTPADCExecutor(log, serverURL, timeout)
 	}
@@ -233,6 +249,22 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 	return failedMap, err
 }
 
+// Close shuts down the executor if it implements ClosableExecutor.
+func (c *Client) Close(ctx context.Context) error {
+	if closer, ok := c.executor.(ClosableExecutor); ok {
+		return closer.Close(ctx)
+	}
+	return nil
+}
+
+// Healthy returns whether the executor is healthy (pingsix mode only).
+func (c *Client) Healthy() bool {
+	if h, ok := c.executor.(ClosableExecutor); ok {
+		return h.Healthy()
+	}
+	return true
+}
+
 func (c *Client) sync(ctx context.Context, task Task) error {
 	c.log.V(1).Info("syncing resources", "task", task)
 
@@ -242,6 +274,11 @@ func (c *Client) sync(ctx context.Context, task Task) error {
 	}
 
 	var errs types.ADCExecutionErrors
+
+	// Check if executor supports direct execution (bypasses file I/O)
+	if directExec, ok := c.executor.(DirectExecutor); ok {
+		return c.syncDirect(ctx, directExec, task)
+	}
 
 	// Record file I/O duration
 	fileIOStart := time.Now()
@@ -286,6 +323,48 @@ func (c *Client) sync(ctx context.Context, task Task) error {
 		}
 
 		// Record metrics
+		pkgmetrics.RecordSyncDuration(config.Name, resourceType, status, duration)
+	}
+
+	if len(errs.Errors) > 0 {
+		return errs
+	}
+	return nil
+}
+
+// syncDirect executes sync directly via DirectExecutor, bypassing file I/O.
+func (c *Client) syncDirect(ctx context.Context, directExec DirectExecutor, task Task) error {
+	if task.Resources == nil {
+		c.log.Info("no resources provided for direct sync")
+		return nil
+	}
+
+	var errs types.ADCExecutionErrors
+
+	for _, config := range task.Configs {
+		startTime := time.Now()
+		resourceType := strings.Join(task.ResourceTypes, ",")
+		if resourceType == "" {
+			resourceType = "all"
+		}
+
+		err := directExec.ExecuteDirect(ctx, task.Resources, task.Labels, task.ResourceTypes)
+		duration := time.Since(startTime).Seconds()
+
+		status := adctypes.StatusSuccess
+		if err != nil {
+			status = "failure"
+			c.log.Error(err, "failed to execute direct sync", "config", config)
+
+			var execErr types.ADCExecutionError
+			if errors.As(err, &execErr) {
+				errs.Errors = append(errs.Errors, execErr)
+				pkgmetrics.RecordExecutionError(config.Name, execErr.Name)
+			} else {
+				pkgmetrics.RecordExecutionError(config.Name, "unknown")
+			}
+		}
+
 		pkgmetrics.RecordSyncDuration(config.Name, resourceType, status, duration)
 	}
 

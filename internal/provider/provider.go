@@ -38,6 +38,7 @@ type Provider interface {
 	Delete(context.Context, client.Object) error
 	Start(context.Context) error
 	NeedLeaderElection() bool
+	Healthy() bool
 }
 
 type TranslateContext struct {

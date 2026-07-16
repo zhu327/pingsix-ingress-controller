@@ -25,6 +25,8 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/api7/etcd-adapter/pkg/adapter"
 	"github.com/go-logr/logr"
@@ -58,53 +60,94 @@ func getConfig() (etcdAdapterAddr, apisixKeyPrefix string) {
 	return
 }
 
+// adapterEventTimeout is the maximum time to wait for the adapter to consume events.
+const adapterEventTimeout = 30 * time.Second
+
 // KindExecutor implements ADCExecutor interface using Kine to sync resources
 type KindExecutor struct {
 	log logr.Logger
 
-	cache   kine.Cache
-	differ  kine.Differ
-	adapter adapter.Adapter
+	cache    kine.Cache
+	differ   kine.Differ
+	adapter  adapter.Adapter
+	listener net.Listener
+	cancel   context.CancelFunc
+	healthy  atomic.Bool
 }
 
-func newEtcdAdapter(log logr.Logger) adapter.Adapter {
+func newEtcdAdapter(log logr.Logger) (adapter.Adapter, net.Listener, error) {
 	a := adapter.NewEtcdAdapter(nil)
 
 	etcdAdapterAddr, _ := getConfig()
 	ln, err := net.Listen("tcp", etcdAdapterAddr)
 	if err != nil {
-		panic(err)
+		return nil, nil, fmt.Errorf("failed to listen on %s: %w", etcdAdapterAddr, err)
 	}
-	go func() {
-		if err := a.Serve(context.Background(), ln); err != nil {
-			panic(err)
-		}
-		log.Info("etcd adapter started")
-	}()
 
-	return a
+	return a, ln, nil
 }
 
 // NewKindExecutor creates a new KindExecutor
-func NewKindExecutor(log logr.Logger) *KindExecutor {
+func NewKindExecutor(log logr.Logger) (*KindExecutor, error) {
 	cache, err := kine.NewMemDBCache()
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("failed to create cache: %w", err)
 	}
-	differ := kine.NewDiffer(cache)
-	return &KindExecutor{
-		log:     log,
-		cache:   cache,
-		differ:  differ,
-		adapter: newEtcdAdapter(log),
+
+	ada, ln, err := newEtcdAdapter(log)
+	if err != nil {
+		return nil, err
 	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	e := &KindExecutor{
+		log:      log,
+		cache:    cache,
+		differ:   kine.NewDiffer(cache),
+		adapter:  ada,
+		listener: ln,
+		cancel:   cancel,
+	}
+
+	go func() {
+		if err := ada.Serve(ctx, ln); err != nil {
+			log.Error(err, "etcd adapter serve error")
+			e.healthy.Store(false)
+		}
+	}()
+	e.healthy.Store(true)
+	log.Info("etcd adapter started", "addr", ln.Addr().String())
+
+	return e, nil
+}
+
+// Close gracefully shuts down the etcd adapter and releases resources.
+func (e *KindExecutor) Close(ctx context.Context) error {
+	e.healthy.Store(false)
+	if e.cancel != nil {
+		e.cancel()
+	}
+	if e.adapter != nil {
+		if err := e.adapter.Shutdown(ctx); err != nil {
+			e.log.Error(err, "failed to shutdown etcd adapter")
+			return err
+		}
+	}
+	e.log.Info("etcd adapter stopped")
+	return nil
+}
+
+// Healthy returns whether the etcd adapter is running.
+func (e *KindExecutor) Healthy() bool {
+	return e.healthy.Load()
+}
+
+// ExecuteDirect executes sync directly with in-memory resources, bypassing file I/O.
+func (e *KindExecutor) ExecuteDirect(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error {
+	return e.runKindSync(ctx, resources, labels, adcTypes)
 }
 
 func (e *KindExecutor) Execute(ctx context.Context, config adctypes.Config, args []string) error {
-	return e.runKindSync(ctx, config, args)
-}
-
-func (e *KindExecutor) runKindSync(_ context.Context, _ adctypes.Config, args []string) error {
 	// Parse args to extract labels, types, and file path
 	labels, adcTypes, filePath, err := e.parseArgs(args)
 	if err != nil {
@@ -116,6 +159,11 @@ func (e *KindExecutor) runKindSync(_ context.Context, _ adctypes.Config, args []
 	if err != nil {
 		return fmt.Errorf("failed to load resources from file %s: %w", filePath, err)
 	}
+
+	return e.runKindSync(ctx, resources, labels, adcTypes)
+}
+
+func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error {
 
 	// Transfer ADC resources to Kine resources
 	e.log.V(1).Info("transferring ADC resources to Kine resources")
@@ -158,11 +206,17 @@ func (e *KindExecutor) runKindSync(_ context.Context, _ adctypes.Config, args []
 		adapterEvents = append(adapterEvents, adapterEvent)
 	}
 
-	// Send events to etcd adapter
+	// Send events to etcd adapter with timeout
 	if len(adapterEvents) > 0 {
 		e.log.V(1).Info("sending events to etcd adapter", "count", len(adapterEvents))
-		e.adapter.EventCh() <- adapterEvents
-		e.log.Info("successfully sent events to etcd adapter")
+		select {
+		case e.adapter.EventCh() <- adapterEvents:
+			e.log.Info("successfully sent events to etcd adapter")
+		case <-time.After(adapterEventTimeout):
+			return fmt.Errorf("timeout sending events to etcd adapter after %s", adapterEventTimeout)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	} else {
 		e.log.Info("no events to send to etcd adapter")
 	}
