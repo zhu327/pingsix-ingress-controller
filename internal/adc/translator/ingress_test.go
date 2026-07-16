@@ -32,7 +32,7 @@ import (
 )
 
 func TestTranslateIngress_ImplementationSpecificPathWithoutAnnotations(t *testing.T) {
-	translator := NewTranslator(logr.Discard(), "")
+	translator := NewTranslator(logr.Discard())
 	pathType := networkingv1.PathTypeImplementationSpecific
 
 	ingress := &networkingv1.Ingress{
