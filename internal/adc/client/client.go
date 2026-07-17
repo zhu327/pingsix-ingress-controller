@@ -250,7 +250,8 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 			}
 		}
 
-		// When every config had nil resources, still publish the sync marker.
+		// No resource sync ran (all nil); still run the internal write barrier
+		// before MarkSynced so Healthy/etcd-serving is not advertised early.
 		if !syncedAny && len(failedConfigs) == 0 {
 			if err := c.publishSyncMarker(ctx); err != nil {
 				return failedMap, err
@@ -264,7 +265,8 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 			len(failedConfigs),
 			strings.Join(failedConfigs, ", "))
 	} else {
-		// Empty config list: publish marker so PingSIX can accept an intentional empty graph.
+		// Empty config list: still barrier + MarkSynced; consumers learn
+		// readiness from etcd-serving, not from the barrier key.
 		if len(configs) == 0 {
 			if markerErr := c.publishSyncMarker(ctx); markerErr != nil {
 				return failedMap, markerErr

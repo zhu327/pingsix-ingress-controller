@@ -107,7 +107,7 @@ func TestKindExecutor_RebuildCacheOnAdapterRestart(t *testing.T) {
 	require.NoError(t, e.EnsureStarted())
 
 	// Re-sync identical resources. Without cache rebuild this would emit only a
-	// marker and leave the new adapter empty of business config.
+	// barrier key and leave the new adapter empty of business config.
 	require.NoError(t, e.ExecuteDirect(ctx, resources, nil, nil))
 	e.MarkSynced()
 	require.NoError(t, assertEtcdKeyExists(ctx, e.endpoint, svcKey))

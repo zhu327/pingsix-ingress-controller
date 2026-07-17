@@ -46,15 +46,19 @@ const (
 	envEtcdAdapterAddr = "ETCD_ADAPTER_ADDR"
 	envApisixKeyPrefix = "APISIX_KEY_PREFIX"
 
-	// IngressSyncedKey is a metadata key written after every successful sync.
-	// PingSIX treats a full-list as intentionally empty only when this key is present.
-	IngressSyncedKey = ".pingsix_ingress_synced"
+	// syncBarrierKey is an ingress-controller-internal etcd key used only as a
+	// write barrier: after pushing events we wait until this key is readable so
+	// the adapter has consumed the batch before we update local cache / mark
+	// synced. It is NOT a PingSIX protocol. Empty-vs-not-ready for consumers is
+	// solved by advertising the pod via ingress.pingsix.io/etcd-serving only
+	// after a successful sync (see provider/apisix/etcd_serving.go).
+	syncBarrierKey = ".ingress_sync_barrier"
 
 	// adapterEventTimeout is the maximum time to wait for the adapter to consume events.
 	adapterEventTimeout = 30 * time.Second
 	// adapterReadyTimeout is how long EnsureStarted waits for Serve to accept clients.
 	adapterReadyTimeout = 15 * time.Second
-	// markerBarrierTimeout is how long we wait for the sync marker to become readable.
+	// markerBarrierTimeout is how long we wait for the sync barrier key to become readable.
 	markerBarrierTimeout = 30 * time.Second
 	// serveShutdownTimeout is how long Close waits for Serve to exit before Shutdown.
 	serveShutdownTimeout = 10 * time.Second
@@ -75,9 +79,9 @@ func getConfig() (etcdAdapterAddr, apisixKeyPrefix string) {
 	return
 }
 
-func ingressSyncedKeyPath() string {
+func syncBarrierKeyPath() string {
 	_, prefix := getConfig()
-	return fmt.Sprintf("%s/%s", strings.TrimRight(prefix, "/"), IngressSyncedKey)
+	return fmt.Sprintf("%s/%s", strings.TrimRight(prefix, "/"), syncBarrierKey)
 }
 
 // dialEndpoint converts a listen address into a client dial target.
@@ -361,7 +365,7 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 	e.log.Info("diff completed", "totalEvents", len(events))
 
 	// Build adapter events without mutating local cache first. Cache is applied
-	// only after the sync marker is confirmed readable in the adapter backend.
+	// only after the internal sync barrier key is confirmed readable.
 	adapterEvents := make([]*adapter.Event, 0, len(events)+1)
 	for _, event := range events {
 		adapterEvent, err := e.convertToAdapterEvent(event)
@@ -388,8 +392,8 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 		return ctx.Err()
 	}
 
-	if err := e.waitForMarker(ctx, endpoint, generation); err != nil {
-		return fmt.Errorf("sync marker barrier failed: %w", err)
+	if err := e.waitForSyncBarrier(ctx, endpoint, generation); err != nil {
+		return fmt.Errorf("sync barrier failed: %w", err)
 	}
 
 	for _, event := range events {
@@ -402,8 +406,10 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 	return nil
 }
 
-// PublishSyncMarker writes only the ingress synced metadata key and waits until
-// it is readable from the adapter backend.
+// PublishSyncMarker writes only the internal sync barrier key and waits until
+// it is readable. Used when a sync produces no resource events (empty graph)
+// so EnsureStarted backends still get a consume barrier before MarkSynced.
+// Consumers (PingSIX) must not depend on this key; use etcd-serving instead.
 func (e *KindExecutor) PublishSyncMarker(ctx context.Context) error {
 	if err := e.EnsureStarted(); err != nil {
 		return err
@@ -424,15 +430,15 @@ func (e *KindExecutor) PublishSyncMarker(ctx context.Context) error {
 
 	select {
 	case ada.EventCh() <- []*adapter.Event{markerEvent}:
-		e.log.Info("published ingress sync marker", "generation", generation)
+		e.log.V(1).Info("published sync barrier key", "generation", generation)
 	case <-time.After(adapterEventTimeout):
-		return fmt.Errorf("timeout publishing sync marker after %s", adapterEventTimeout)
+		return fmt.Errorf("timeout publishing sync barrier after %s", adapterEventTimeout)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 
-	if err := e.waitForMarker(ctx, endpoint, generation); err != nil {
-		return fmt.Errorf("sync marker barrier failed: %w", err)
+	if err := e.waitForSyncBarrier(ctx, endpoint, generation); err != nil {
+		return fmt.Errorf("sync barrier failed: %w", err)
 	}
 	return nil
 }
@@ -444,24 +450,24 @@ func (e *KindExecutor) buildSyncMarkerEvent() (*adapter.Event, int64, error) {
 		"timestamp":  time.Now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to marshal sync marker: %w", err)
+		return nil, 0, fmt.Errorf("failed to marshal sync barrier: %w", err)
 	}
 	evType := adapter.EventUpdate
 	if e.markerCreated.CompareAndSwap(false, true) {
 		evType = adapter.EventAdd
 	}
 	return &adapter.Event{
-		Key:   ingressSyncedKeyPath(),
+		Key:   syncBarrierKeyPath(),
 		Type:  evType,
 		Value: value,
 	}, gen, nil
 }
 
-type syncMarkerValue struct {
+type syncBarrierValue struct {
 	Generation int64 `json:"generation"`
 }
 
-func (e *KindExecutor) waitForMarker(ctx context.Context, endpoint string, generation int64) error {
+func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, endpoint string, generation int64) error {
 	barrierCtx, cancel := context.WithTimeout(ctx, markerBarrierTimeout)
 	defer cancel()
 
@@ -471,7 +477,7 @@ func (e *KindExecutor) waitForMarker(ctx context.Context, endpoint string, gener
 	}
 	defer cli.Close()
 
-	key := ingressSyncedKeyPath()
+	key := syncBarrierKeyPath()
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -480,10 +486,10 @@ func (e *KindExecutor) waitForMarker(ctx context.Context, endpoint string, gener
 		resp, err := cli.Get(gctx, key)
 		gcancel()
 		if err == nil && len(resp.Kvs) > 0 {
-			var marker syncMarkerValue
+			var marker syncBarrierValue
 			if jsonErr := json.Unmarshal(resp.Kvs[0].Value, &marker); jsonErr == nil {
 				if marker.Generation >= generation {
-					e.log.V(1).Info("sync marker barrier passed", "generation", generation)
+					e.log.V(1).Info("sync barrier passed", "generation", generation)
 					return nil
 				}
 			}
@@ -491,7 +497,7 @@ func (e *KindExecutor) waitForMarker(ctx context.Context, endpoint string, gener
 
 		select {
 		case <-barrierCtx.Done():
-			return fmt.Errorf("timed out waiting for sync marker generation %d: %w", generation, barrierCtx.Err())
+			return fmt.Errorf("timed out waiting for sync barrier generation %d: %w", generation, barrierCtx.Err())
 		case <-ticker.C:
 		}
 	}

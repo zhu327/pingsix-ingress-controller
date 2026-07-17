@@ -28,8 +28,11 @@ import (
 )
 
 const (
-	// EtcdServingLabelKey marks the leader pod that has completed at least one
-	// successful sync and may receive PingSIX etcd traffic.
+	// EtcdServingLabelKey is the external readiness contract for PingSIX (and
+	// any etcd client): only pods with this label have completed at least one
+	// successful sync and may receive etcd traffic. Point the Service selector
+	// at this label so clients never see a pre-sync empty store. Do not use
+	// ingress-internal sync-barrier etcd keys as a cross-component protocol.
 	EtcdServingLabelKey   = "ingress.pingsix.io/etcd-serving"
 	EtcdServingLabelValue = "true"
 )
