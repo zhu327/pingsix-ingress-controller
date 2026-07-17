@@ -65,8 +65,13 @@ type apisixProvider struct {
 
 	syncCh chan struct{}
 
-	client *adcclient.Client
-	log    logr.Logger
+	client     *adcclient.Client
+	kubeClient client.Client
+	log        logr.Logger
+
+	etcdServingLabeled bool
+	// healthyFn overrides client.Healthy in tests when non-nil.
+	healthyFn func() bool
 }
 
 func New(log logr.Logger, updater status.Updater, readier readiness.ReadinessManager, opts ...provider.Option) (provider.Provider, error) {
@@ -85,6 +90,7 @@ func New(log logr.Logger, updater status.Updater, readier readiness.ReadinessMan
 
 	return &apisixProvider{
 		client:     cli,
+		kubeClient: o.KubeClient,
 		Options:    o,
 		translator: translator.NewTranslator(log),
 		updater:    updater,
@@ -251,9 +257,22 @@ func (d *apisixProvider) buildConfig(tctx *provider.TranslateContext, nnk types.
 }
 
 func (d *apisixProvider) Start(ctx context.Context) error {
-	d.log.Info("starting provider, waiting for readiness")
+	d.log.Info("starting provider (leader), ensuring backend started")
+	if err := d.client.EnsureStarted(); err != nil {
+		return err
+	}
+
+	d.log.Info("waiting for readiness")
 	d.readier.WaitReady(ctx, 5*time.Minute)
 	d.log.Info("Ready detected, starting sync loop")
+
+	// Immediate first sync so the etcd adapter is populated before we advertise
+	// ourselves via the etcd-serving label / readyz.
+	if err := d.sync(ctx); err != nil {
+		d.log.Error(err, "initial sync failed")
+	} else {
+		d.promoteEtcdServing(ctx)
+	}
 
 	initalSyncDelay := d.InitSyncDelay
 	if initalSyncDelay > 0 {
@@ -276,6 +295,7 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 		case <-retrier.C():
 		case <-ctx.Done():
 			retrier.Reset()
+			d.demoteEtcdServing(context.Background())
 			// Gracefully shut down the ADC client (closes etcd adapter in pingsix mode)
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -289,8 +309,36 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 			retrier.Next()
 		} else {
 			retrier.Reset()
+			d.promoteEtcdServing(ctx)
 		}
 	}
+}
+
+func (d *apisixProvider) backendHealthy() bool {
+	if d.healthyFn != nil {
+		return d.healthyFn()
+	}
+	return d.client.Healthy()
+}
+
+func (d *apisixProvider) promoteEtcdServing(ctx context.Context) {
+	if d.etcdServingLabeled || !d.backendHealthy() {
+		return
+	}
+	if err := d.setEtcdServingLabel(ctx, true); err != nil {
+		d.log.Error(err, "failed to promote etcd-serving label; will retry on next sync")
+		return
+	}
+	d.etcdServingLabeled = true
+}
+
+func (d *apisixProvider) demoteEtcdServing(ctx context.Context) {
+	if err := d.setEtcdServingLabel(ctx, false); err != nil {
+		d.log.Error(err, "failed to demote etcd-serving label; will retry")
+		// Keep etcdServingLabeled true so subsequent demote attempts continue.
+		return
+	}
+	d.etcdServingLabeled = false
 }
 
 // Healthy returns whether the provider's ADC client is healthy.

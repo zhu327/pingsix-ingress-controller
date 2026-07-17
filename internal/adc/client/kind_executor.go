@@ -25,11 +25,13 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/api7/etcd-adapter/pkg/adapter"
 	"github.com/go-logr/logr"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
 	"github.com/apache/apisix-ingress-controller/internal/adc/kine"
@@ -43,6 +45,19 @@ const (
 	// Environment variable names
 	envEtcdAdapterAddr = "ETCD_ADAPTER_ADDR"
 	envApisixKeyPrefix = "APISIX_KEY_PREFIX"
+
+	// IngressSyncedKey is a metadata key written after every successful sync.
+	// PingSIX treats a full-list as intentionally empty only when this key is present.
+	IngressSyncedKey = ".pingsix_ingress_synced"
+
+	// adapterEventTimeout is the maximum time to wait for the adapter to consume events.
+	adapterEventTimeout = 30 * time.Second
+	// adapterReadyTimeout is how long EnsureStarted waits for Serve to accept clients.
+	adapterReadyTimeout = 15 * time.Second
+	// markerBarrierTimeout is how long we wait for the sync marker to become readable.
+	markerBarrierTimeout = 30 * time.Second
+	// serveShutdownTimeout is how long Close waits for Serve to exit before Shutdown.
+	serveShutdownTimeout = 10 * time.Second
 )
 
 // getConfig returns configuration values from environment variables with defaults
@@ -60,22 +75,128 @@ func getConfig() (etcdAdapterAddr, apisixKeyPrefix string) {
 	return
 }
 
-// adapterEventTimeout is the maximum time to wait for the adapter to consume events.
-const adapterEventTimeout = 30 * time.Second
+func ingressSyncedKeyPath() string {
+	_, prefix := getConfig()
+	return fmt.Sprintf("%s/%s", strings.TrimRight(prefix, "/"), IngressSyncedKey)
+}
 
-// KindExecutor implements ADCExecutor interface using Kine to sync resources
+// dialEndpoint converts a listen address into a client dial target.
+func dialEndpoint(listenAddr string) (string, error) {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "", err
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// KindExecutor implements ADCExecutor interface using Kine to sync resources.
+// The etcd adapter is started lazily via EnsureStarted (leader-only) so
+// follower pods never expose an empty in-memory store.
 type KindExecutor struct {
 	log logr.Logger
 
-	cache    kine.Cache
-	differ   kine.Differ
-	adapter  adapter.Adapter
-	listener net.Listener
-	cancel   context.CancelFunc
-	healthy  atomic.Bool
+	mu        sync.Mutex
+	cache     kine.Cache
+	differ    kine.Differ
+	adapter   adapter.Adapter
+	listener  net.Listener
+	cancel    context.CancelFunc
+	serveDone chan struct{}
+	endpoint  string
+
+	running        atomic.Bool
+	syncedOnce     atomic.Bool
+	syncGeneration atomic.Int64
+	markerCreated  atomic.Bool
 }
 
-func newEtcdAdapter(log logr.Logger) (adapter.Adapter, net.Listener, error) {
+// NewKindExecutor creates a new KindExecutor without starting the etcd adapter.
+func NewKindExecutor(log logr.Logger) (*KindExecutor, error) {
+	cache, err := kine.NewMemDBCache()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cache: %w", err)
+	}
+
+	return &KindExecutor{
+		log:    log,
+		cache:  cache,
+		differ: kine.NewDiffer(cache),
+	}, nil
+}
+
+// EnsureStarted starts the etcd adapter if it is not already running and waits
+// until it accepts etcd clients (Serve finished initializing).
+func (e *KindExecutor) EnsureStarted() error {
+	e.mu.Lock()
+	if e.running.Load() {
+		e.mu.Unlock()
+		return nil
+	}
+
+	ada, ln, err := newEtcdAdapter()
+	if err != nil {
+		e.mu.Unlock()
+		return err
+	}
+
+	endpoint, err := dialEndpoint(ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		e.mu.Unlock()
+		return fmt.Errorf("failed to derive etcd dial endpoint: %w", err)
+	}
+
+	// New adapter backends start empty. Rebuild the in-memory cache/differ so
+	// the next Diff emits a full snapshot instead of a marker-only update.
+	cache, err := kine.NewMemDBCache()
+	if err != nil {
+		_ = ln.Close()
+		e.mu.Unlock()
+		return fmt.Errorf("failed to rebuild cache for new adapter: %w", err)
+	}
+	e.cache = cache
+	e.differ = kine.NewDiffer(cache)
+	e.markerCreated.Store(false)
+	e.syncedOnce.Store(false)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan struct{})
+	e.adapter = ada
+	e.listener = ln
+	e.cancel = cancel
+	e.serveDone = serveDone
+	e.endpoint = endpoint
+	listenAddr := ln.Addr().String()
+
+	go func() {
+		defer close(serveDone)
+		if err := ada.Serve(ctx, ln); err != nil {
+			e.log.Error(err, "etcd adapter serve error")
+		}
+		e.running.Store(false)
+		e.syncedOnce.Store(false)
+	}()
+	e.mu.Unlock()
+
+	// Wait for readiness without holding mu so Close can proceed if needed.
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), adapterReadyTimeout)
+	defer readyCancel()
+	if err := e.waitAdapterReady(readyCtx, endpoint); err != nil {
+		_ = e.Close(context.Background())
+		return fmt.Errorf("etcd adapter failed to become ready: %w", err)
+	}
+
+	e.mu.Lock()
+	e.running.Store(true)
+	e.mu.Unlock()
+	e.log.Info("etcd adapter started", "addr", listenAddr, "endpoint", endpoint)
+	return nil
+}
+
+func newEtcdAdapter() (adapter.Adapter, net.Listener, error) {
 	a := adapter.NewEtcdAdapter(nil)
 
 	etcdAdapterAddr, _ := getConfig()
@@ -87,74 +208,121 @@ func newEtcdAdapter(log logr.Logger) (adapter.Adapter, net.Listener, error) {
 	return a, ln, nil
 }
 
-// NewKindExecutor creates a new KindExecutor
-func NewKindExecutor(log logr.Logger) (*KindExecutor, error) {
-	cache, err := kine.NewMemDBCache()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cache: %w", err)
-	}
-
-	ada, ln, err := newEtcdAdapter(log)
-	if err != nil {
-		return nil, err
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	e := &KindExecutor{
-		log:      log,
-		cache:    cache,
-		differ:   kine.NewDiffer(cache),
-		adapter:  ada,
-		listener: ln,
-		cancel:   cancel,
-	}
-
-	go func() {
-		if err := ada.Serve(ctx, ln); err != nil {
-			log.Error(err, "etcd adapter serve error")
-			e.healthy.Store(false)
+func (e *KindExecutor) waitAdapterReady(ctx context.Context, endpoint string) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		cli, err := e.newEtcdClient(endpoint)
+		if err == nil {
+			cctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			_, getErr := cli.Get(cctx, "health-check")
+			cancel()
+			_ = cli.Close()
+			if getErr == nil {
+				return nil
+			}
+			lastErr = getErr
+		} else {
+			lastErr = err
 		}
-	}()
-	e.healthy.Store(true)
-	log.Info("etcd adapter started", "addr", ln.Addr().String())
 
-	return e, nil
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("%w: last error: %v", ctx.Err(), lastErr)
+			}
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
-// Close gracefully shuts down the etcd adapter and releases resources.
+func (e *KindExecutor) newEtcdClient(endpoint string) (*clientv3.Client, error) {
+	return clientv3.New(clientv3.Config{
+		Endpoints:   []string{endpoint},
+		DialTimeout: 500 * time.Millisecond,
+	})
+}
+
+// Close gracefully shuts down the etcd adapter and clears synced state.
+// It waits for Serve to exit before calling Shutdown to avoid data races on
+// the adapter's internal gRPC server fields.
 func (e *KindExecutor) Close(ctx context.Context) error {
-	e.healthy.Store(false)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.syncedOnce.Store(false)
+	e.running.Store(false)
+	e.markerCreated.Store(false)
+
 	if e.cancel != nil {
 		e.cancel()
+		e.cancel = nil
 	}
-	if e.adapter != nil {
-		if err := e.adapter.Shutdown(ctx); err != nil {
-			e.log.Error(err, "failed to shutdown etcd adapter")
-			return err
+	if e.listener != nil {
+		_ = e.listener.Close()
+		e.listener = nil
+	}
+
+	if e.serveDone != nil {
+		select {
+		case <-e.serveDone:
+		case <-time.After(serveShutdownTimeout):
+			e.log.Info("timed out waiting for etcd adapter Serve to exit")
+		case <-ctx.Done():
 		}
+		e.serveDone = nil
 	}
+
+	if e.adapter != nil {
+		ada := e.adapter
+		e.adapter = nil
+		// Serve has exited (or timed out); Shutdown is best-effort cleanup.
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					e.log.Info("etcd adapter shutdown recovered from panic", "panic", r)
+				}
+			}()
+			if err := ada.Shutdown(ctx); err != nil {
+				e.log.V(1).Info("etcd adapter shutdown returned error", "error", err)
+			}
+		}()
+	}
+	e.endpoint = ""
 	e.log.Info("etcd adapter stopped")
 	return nil
 }
 
-// Healthy returns whether the etcd adapter is running.
+// MarkSynced records that at least one successful sync completed.
+func (e *KindExecutor) MarkSynced() {
+	e.syncedOnce.Store(true)
+}
+
+// Healthy returns true only when the adapter is running and has synced once.
 func (e *KindExecutor) Healthy() bool {
-	return e.healthy.Load()
+	return e.running.Load() && e.syncedOnce.Load()
 }
 
 // ExecuteDirect executes sync directly with in-memory resources, bypassing file I/O.
 func (e *KindExecutor) ExecuteDirect(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error {
+	if err := e.EnsureStarted(); err != nil {
+		return err
+	}
 	return e.runKindSync(ctx, resources, labels, adcTypes)
 }
 
 func (e *KindExecutor) Execute(ctx context.Context, config adctypes.Config, args []string) error {
-	// Parse args to extract labels, types, and file path
+	if err := e.EnsureStarted(); err != nil {
+		return err
+	}
+
 	labels, adcTypes, filePath, err := e.parseArgs(args)
 	if err != nil {
 		return fmt.Errorf("failed to parse args: %w", err)
 	}
 
-	// Load resources from file
 	resources, err := e.loadResourcesFromFile(filePath)
 	if err != nil {
 		return fmt.Errorf("failed to load resources from file %s: %w", filePath, err)
@@ -164,18 +332,22 @@ func (e *KindExecutor) Execute(ctx context.Context, config adctypes.Config, args
 }
 
 func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error {
+	e.mu.Lock()
+	ada := e.adapter
+	endpoint := e.endpoint
+	e.mu.Unlock()
+	if ada == nil {
+		return errors.New("etcd adapter is not started")
+	}
 
-	// Transfer ADC resources to Kine resources
 	e.log.V(1).Info("transferring ADC resources to Kine resources")
 	transferredResources, err := kine.TransferResources(resources)
 	if err != nil {
 		return fmt.Errorf("failed to transfer resources: %w", err)
 	}
 
-	// Convert ADC types to Kine types
 	kineTypes := e.convertADCTypesToKineTypes(adcTypes)
 
-	// Generate diff events
 	e.log.V(1).Info("generating diff events")
 	diffOpts := &kine.DiffOptions{
 		Labels: labels,
@@ -188,16 +360,10 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 
 	e.log.Info("diff completed", "totalEvents", len(events))
 
-	// Process events: apply cache changes and send to etcd adapter
-	adapterEvents := make([]*adapter.Event, 0, len(events))
+	// Build adapter events without mutating local cache first. Cache is applied
+	// only after the sync marker is confirmed readable in the adapter backend.
+	adapterEvents := make([]*adapter.Event, 0, len(events)+1)
 	for _, event := range events {
-		// Apply cache changes
-		if err := e.applyCacheChange(event); err != nil {
-			e.log.Error(err, "failed to apply cache change", "event", event)
-			return fmt.Errorf("failed to apply cache change: %w", err)
-		}
-
-		// Convert kine event to adapter event
 		adapterEvent, err := e.convertToAdapterEvent(event)
 		if err != nil {
 			e.log.Error(err, "failed to convert event", "event", event)
@@ -206,22 +372,129 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 		adapterEvents = append(adapterEvents, adapterEvent)
 	}
 
-	// Send events to etcd adapter with timeout
-	if len(adapterEvents) > 0 {
-		e.log.V(1).Info("sending events to etcd adapter", "count", len(adapterEvents))
-		select {
-		case e.adapter.EventCh() <- adapterEvents:
-			e.log.Info("successfully sent events to etcd adapter")
-		case <-time.After(adapterEventTimeout):
-			return fmt.Errorf("timeout sending events to etcd adapter after %s", adapterEventTimeout)
-		case <-ctx.Done():
-			return ctx.Err()
+	markerEvent, generation, err := e.buildSyncMarkerEvent()
+	if err != nil {
+		return err
+	}
+	adapterEvents = append(adapterEvents, markerEvent)
+
+	e.log.V(1).Info("sending events to etcd adapter", "count", len(adapterEvents), "generation", generation)
+	select {
+	case ada.EventCh() <- adapterEvents:
+		e.log.Info("successfully sent events to etcd adapter")
+	case <-time.After(adapterEventTimeout):
+		return fmt.Errorf("timeout sending events to etcd adapter after %s", adapterEventTimeout)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	if err := e.waitForMarker(ctx, endpoint, generation); err != nil {
+		return fmt.Errorf("sync marker barrier failed: %w", err)
+	}
+
+	for _, event := range events {
+		if err := e.applyCacheChange(event); err != nil {
+			e.log.Error(err, "failed to apply cache change after barrier", "event", event)
+			return fmt.Errorf("failed to apply cache change: %w", err)
 		}
-	} else {
-		e.log.Info("no events to send to etcd adapter")
 	}
 
 	return nil
+}
+
+// PublishSyncMarker writes only the ingress synced metadata key and waits until
+// it is readable from the adapter backend.
+func (e *KindExecutor) PublishSyncMarker(ctx context.Context) error {
+	if err := e.EnsureStarted(); err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	ada := e.adapter
+	endpoint := e.endpoint
+	e.mu.Unlock()
+	if ada == nil {
+		return errors.New("etcd adapter is not started")
+	}
+
+	markerEvent, generation, err := e.buildSyncMarkerEvent()
+	if err != nil {
+		return err
+	}
+
+	select {
+	case ada.EventCh() <- []*adapter.Event{markerEvent}:
+		e.log.Info("published ingress sync marker", "generation", generation)
+	case <-time.After(adapterEventTimeout):
+		return fmt.Errorf("timeout publishing sync marker after %s", adapterEventTimeout)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	if err := e.waitForMarker(ctx, endpoint, generation); err != nil {
+		return fmt.Errorf("sync marker barrier failed: %w", err)
+	}
+	return nil
+}
+
+func (e *KindExecutor) buildSyncMarkerEvent() (*adapter.Event, int64, error) {
+	gen := e.syncGeneration.Add(1)
+	value, err := json.Marshal(map[string]any{
+		"generation": gen,
+		"timestamp":  time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to marshal sync marker: %w", err)
+	}
+	evType := adapter.EventUpdate
+	if e.markerCreated.CompareAndSwap(false, true) {
+		evType = adapter.EventAdd
+	}
+	return &adapter.Event{
+		Key:   ingressSyncedKeyPath(),
+		Type:  evType,
+		Value: value,
+	}, gen, nil
+}
+
+type syncMarkerValue struct {
+	Generation int64 `json:"generation"`
+}
+
+func (e *KindExecutor) waitForMarker(ctx context.Context, endpoint string, generation int64) error {
+	barrierCtx, cancel := context.WithTimeout(ctx, markerBarrierTimeout)
+	defer cancel()
+
+	cli, err := e.newEtcdClient(endpoint)
+	if err != nil {
+		return err
+	}
+	defer cli.Close()
+
+	key := ingressSyncedKeyPath()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		gctx, gcancel := context.WithTimeout(barrierCtx, 500*time.Millisecond)
+		resp, err := cli.Get(gctx, key)
+		gcancel()
+		if err == nil && len(resp.Kvs) > 0 {
+			var marker syncMarkerValue
+			if jsonErr := json.Unmarshal(resp.Kvs[0].Value, &marker); jsonErr == nil {
+				if marker.Generation >= generation {
+					e.log.V(1).Info("sync marker barrier passed", "generation", generation)
+					return nil
+				}
+			}
+		}
+
+		select {
+		case <-barrierCtx.Done():
+			return fmt.Errorf("timed out waiting for sync marker generation %d: %w", generation, barrierCtx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // convertADCTypesToKineTypes converts ADC resource types to Kine resource types
@@ -230,7 +503,6 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 // ADC GlobalRule -> Kine GlobalRule
 func (e *KindExecutor) convertADCTypesToKineTypes(adcTypes []string) []string {
 	if len(adcTypes) == 0 {
-		// If no types specified, return empty to include all types
 		return nil
 	}
 
@@ -238,7 +510,6 @@ func (e *KindExecutor) convertADCTypesToKineTypes(adcTypes []string) []string {
 	for _, adcType := range adcTypes {
 		switch adcType {
 		case adctypes.TypeService:
-			// ADC Service transfers to both Kine Service and Route
 			kineTypesSet[string(kine.ResourceTypeService)] = true
 			kineTypesSet[string(kine.ResourceTypeRoute)] = true
 			kineTypesSet[string(kine.ResourceTypeUpstream)] = true
@@ -249,7 +520,6 @@ func (e *KindExecutor) convertADCTypesToKineTypes(adcTypes []string) []string {
 		}
 	}
 
-	// Convert set to slice
 	kineTypes := make([]string, 0, len(kineTypesSet))
 	for kineType := range kineTypesSet {
 		kineTypes = append(kineTypes, kineType)
@@ -259,7 +529,6 @@ func (e *KindExecutor) convertADCTypesToKineTypes(adcTypes []string) []string {
 	return kineTypes
 }
 
-// applyCacheChange applies a single event to the cache
 func (e *KindExecutor) applyCacheChange(event kine.Event) error {
 	switch event.Type {
 	case kine.EventTypeCreate, kine.EventTypeUpdate:
@@ -271,9 +540,7 @@ func (e *KindExecutor) applyCacheChange(event kine.Event) error {
 	}
 }
 
-// convertToAdapterEvent converts a kine event to an adapter event
 func (e *KindExecutor) convertToAdapterEvent(event kine.Event) (*adapter.Event, error) {
-	// Build key with /apisix prefix
 	_, apisixKeyPrefix := getConfig()
 	key := fmt.Sprintf("%s/%s/%s", apisixKeyPrefix, event.ResourceType, event.ResourceID)
 
@@ -281,7 +548,6 @@ func (e *KindExecutor) convertToAdapterEvent(event kine.Event) (*adapter.Event, 
 		Key: key,
 	}
 
-	// Set event type
 	switch event.Type {
 	case kine.EventTypeCreate:
 		adapterEvent.Type = adapter.EventAdd
@@ -293,7 +559,6 @@ func (e *KindExecutor) convertToAdapterEvent(event kine.Event) (*adapter.Event, 
 		return nil, fmt.Errorf("unknown event type: %s", event.Type)
 	}
 
-	// Serialize value for CREATE and UPDATE events
 	if event.Type != kine.EventTypeDelete {
 		valueBytes, err := json.Marshal(event.NewValue)
 		if err != nil {
@@ -305,7 +570,6 @@ func (e *KindExecutor) convertToAdapterEvent(event kine.Event) (*adapter.Event, 
 	return adapterEvent, nil
 }
 
-// parseArgs parses the command line arguments to extract labels, types, and file path
 func (e *KindExecutor) parseArgs(args []string) (map[string]string, []string, string, error) {
 	labels := make(map[string]string)
 	var types []string
@@ -342,7 +606,6 @@ func (e *KindExecutor) parseArgs(args []string) (map[string]string, []string, st
 	return labels, types, filePath, nil
 }
 
-// loadResourcesFromFile loads ADC resources from the specified file
 func (e *KindExecutor) loadResourcesFromFile(filePath string) (*adctypes.Resources, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {

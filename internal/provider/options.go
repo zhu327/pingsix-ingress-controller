@@ -19,6 +19,8 @@ package provider
 
 import (
 	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type Option interface {
@@ -31,6 +33,7 @@ type Options struct {
 	InitSyncDelay           time.Duration
 	DefaultBackendMode      string
 	DefaultResolveEndpoints bool
+	KubeClient              client.Client
 }
 
 func (o *Options) ApplyToList(lo *Options) {
@@ -48,6 +51,9 @@ func (o *Options) ApplyToList(lo *Options) {
 	}
 	if o.DefaultResolveEndpoints {
 		lo.DefaultResolveEndpoints = o.DefaultResolveEndpoints
+	}
+	if o.KubeClient != nil {
+		lo.KubeClient = o.KubeClient
 	}
 }
 
@@ -76,4 +82,16 @@ func (r defaultResolveEndpointsOption) ApplyToList(o *Options) {
 
 func WithDefaultResolveEndpoints() Option {
 	return defaultResolveEndpointsOption(true)
+}
+
+type kubeClientOption struct {
+	client client.Client
+}
+
+func (k kubeClientOption) ApplyToList(o *Options) {
+	o.KubeClient = k.client
+}
+
+func WithKubeClient(c client.Client) Option {
+	return kubeClientOption{client: c}
 }

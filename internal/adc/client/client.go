@@ -48,6 +48,14 @@ type ClosableExecutor interface {
 	Healthy() bool
 }
 
+// LeaderAwareExecutor is implemented by executors that must start only on the
+// leader and expose synced readiness (pingsix KindExecutor).
+type LeaderAwareExecutor interface {
+	EnsureStarted() error
+	MarkSynced()
+	PublishSyncMarker(ctx context.Context) error
+}
+
 type Client struct {
 	syncMu sync.RWMutex
 	mu     sync.Mutex
@@ -202,40 +210,50 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 
 	configs := c.ConfigManager.List()
 
-	if len(configs) == 0 {
-		c.log.Info("no GatewayProxy configs provided")
-		return nil, nil
-	}
-
-	c.log.V(1).Info("syncing resources with multiple configs", "configs", configs)
-
 	failedMap := map[string]types.ADCExecutionErrors{}
 	var failedConfigs []string
-	for _, config := range configs {
-		name := config.Name
-		resources, err := c.GetResources(name)
-		if err != nil {
-			c.log.Error(err, "failed to get resources from store", "name", name)
-			failedConfigs = append(failedConfigs, name)
-			continue
-		}
-		if resources == nil {
-			continue
-		}
-		c.log.Info("syncing resources for config", "service_number", len(resources.Services))
 
-		if err := c.sync(ctx, Task{
-			Name: name + "-sync",
-			Configs: map[types.NamespacedNameKind]adctypes.Config{
-				{}: config,
-			},
-			Resources: resources,
-		}); err != nil {
-			c.log.Error(err, "failed to sync resources", "name", name)
-			failedConfigs = append(failedConfigs, name)
-			var execErrs types.ADCExecutionErrors
-			if errors.As(err, &execErrs) {
-				failedMap[name] = execErrs
+	if len(configs) == 0 {
+		c.log.Info("no GatewayProxy configs provided")
+	} else {
+		c.log.V(1).Info("syncing resources with multiple configs", "configs", configs)
+
+		syncedAny := false
+		for _, config := range configs {
+			name := config.Name
+			resources, err := c.GetResources(name)
+			if err != nil {
+				c.log.Error(err, "failed to get resources from store", "name", name)
+				failedConfigs = append(failedConfigs, name)
+				continue
+			}
+			if resources == nil {
+				continue
+			}
+			c.log.Info("syncing resources for config", "service_number", len(resources.Services))
+
+			if err := c.sync(ctx, Task{
+				Name: name + "-sync",
+				Configs: map[types.NamespacedNameKind]adctypes.Config{
+					{}: config,
+				},
+				Resources: resources,
+			}); err != nil {
+				c.log.Error(err, "failed to sync resources", "name", name)
+				failedConfigs = append(failedConfigs, name)
+				var execErrs types.ADCExecutionErrors
+				if errors.As(err, &execErrs) {
+					failedMap[name] = execErrs
+				}
+			} else {
+				syncedAny = true
+			}
+		}
+
+		// When every config had nil resources, still publish the sync marker.
+		if !syncedAny && len(failedConfigs) == 0 {
+			if err := c.publishSyncMarker(ctx); err != nil {
+				return failedMap, err
 			}
 		}
 	}
@@ -245,8 +263,37 @@ func (c *Client) Sync(ctx context.Context) (map[string]types.ADCExecutionErrors,
 		err = fmt.Errorf("failed to sync %d configs: %s",
 			len(failedConfigs),
 			strings.Join(failedConfigs, ", "))
+	} else {
+		// Empty config list: publish marker so PingSIX can accept an intentional empty graph.
+		if len(configs) == 0 {
+			if markerErr := c.publishSyncMarker(ctx); markerErr != nil {
+				return failedMap, markerErr
+			}
+		}
+		c.markSynced()
 	}
 	return failedMap, err
+}
+
+// EnsureStarted starts leader-only backends (etcd adapter in pingsix mode).
+func (c *Client) EnsureStarted() error {
+	if starter, ok := c.executor.(LeaderAwareExecutor); ok {
+		return starter.EnsureStarted()
+	}
+	return nil
+}
+
+func (c *Client) markSynced() {
+	if starter, ok := c.executor.(LeaderAwareExecutor); ok {
+		starter.MarkSynced()
+	}
+}
+
+func (c *Client) publishSyncMarker(ctx context.Context) error {
+	if starter, ok := c.executor.(LeaderAwareExecutor); ok {
+		return starter.PublishSyncMarker(ctx)
+	}
+	return nil
 }
 
 // Close shuts down the executor if it implements ClosableExecutor.
