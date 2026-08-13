@@ -10,6 +10,7 @@ import (
 func TestTransferService(t *testing.T) {
 	// Create a test ADC Service
 	priority := int64(10)
+	enableWebsocket := true
 	adcSvc := &adc.Service{
 		Metadata: adc.Metadata{
 			ID:   "",
@@ -54,6 +55,7 @@ func TestTransferService(t *testing.T) {
 						"rate": 100,
 					},
 				},
+				EnableWebsocket: &enableWebsocket,
 			},
 			{
 				Metadata: adc.Metadata{
@@ -135,6 +137,10 @@ func TestTransferService(t *testing.T) {
 		t.Errorf("Expected priority 10, got %d", route1.Priority)
 	}
 
+	if !route1.EnableWebsocket {
+		t.Error("Route1 EnableWebsocket should be true")
+	}
+
 	if route1.ServiceID == nil {
 		t.Error("Route1 ServiceID should not be nil")
 	}
@@ -151,6 +157,53 @@ func TestTransferService(t *testing.T) {
 
 	if route2.ServiceID == nil {
 		t.Error("Route2 ServiceID should not be nil")
+	}
+}
+
+// boolPtr returns a pointer to the given bool value.
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func TestTransferRouteEnableWebsocket(t *testing.T) {
+	tests := []struct {
+		name     string
+		adcValue *bool
+		want     bool
+	}{
+		{name: "nil defaults to false", adcValue: nil, want: false},
+		{name: "true", adcValue: boolPtr(true), want: true},
+		{name: "false", adcValue: boolPtr(false), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adcSvc := &adc.Service{
+				Metadata: adc.Metadata{Name: "ws-service"},
+				Upstream: &adc.Upstream{
+					Metadata: adc.Metadata{Name: "ws-upstream"},
+					Nodes:    adc.UpstreamNodes{{Host: "127.0.0.1", Port: 8080, Weight: 100}},
+				},
+				Routes: []*adc.Route{
+					{
+						Metadata:        adc.Metadata{Name: "ws-route"},
+						Uris:            []string{"/ws"},
+						EnableWebsocket: tt.adcValue,
+					},
+				},
+			}
+
+			_, kineRoutes, _, err := TransferService(adcSvc)
+			if err != nil {
+				t.Fatalf("TransferService failed: %v", err)
+			}
+			if len(kineRoutes) != 1 {
+				t.Fatalf("Expected 1 route, got %d", len(kineRoutes))
+			}
+			if kineRoutes[0].EnableWebsocket != tt.want {
+				t.Errorf("EnableWebsocket = %v, want %v", kineRoutes[0].EnableWebsocket, tt.want)
+			}
+		})
 	}
 }
 

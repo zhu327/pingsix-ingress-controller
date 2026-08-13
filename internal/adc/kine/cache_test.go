@@ -476,6 +476,7 @@ func TestCacheDeepCopy(t *testing.T) {
 				"enabled": true,
 			},
 		},
+		EnableWebsocket: true,
 	}
 
 	err = cache.InsertRoute(route)
@@ -504,5 +505,8 @@ func TestCacheDeepCopy(t *testing.T) {
 	}
 	if retrieved2.URIs[0] != "/api" {
 		t.Error("Original route URIs were modified (deep copy failed)")
+	}
+	if !retrieved2.EnableWebsocket {
+		t.Error("EnableWebsocket was not copied (deep copy failed)")
 	}
 }

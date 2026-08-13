@@ -101,6 +101,10 @@ type Route struct {
 	UpstreamID *string        `json:"upstream_id,omitempty"`
 	ServiceID  *string        `json:"service_id,omitempty"`
 	Timeout    *Timeout       `json:"timeout,omitempty"`
+
+	// EnableWebsocket enables or disables websocket support for this route,
+	// matching pingsix's `enable_websocket` field (defaults to false).
+	EnableWebsocket bool `json:"enable_websocket,omitempty"`
 }
 
 // Validate validates the Route

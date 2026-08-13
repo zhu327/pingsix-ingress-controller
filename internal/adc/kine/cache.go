@@ -533,14 +533,15 @@ func (r *Route) DeepCopy() *Route {
 		return nil
 	}
 	copied := &Route{
-		Metadata: copyMetadata(r.Metadata),
-		URIs:     copyStringSlice(r.URIs),
-		Methods:  copyMethods(r.Methods),
-		Hosts:    copyStringSlice(r.Hosts),
-		Priority: r.Priority,
-		Plugins:  copyPlugins(r.Plugins),
-		Upstream: r.Upstream.DeepCopy(),
-		Timeout:  copyTimeout(r.Timeout),
+		Metadata:        copyMetadata(r.Metadata),
+		URIs:            copyStringSlice(r.URIs),
+		Methods:         copyMethods(r.Methods),
+		Hosts:           copyStringSlice(r.Hosts),
+		Priority:        r.Priority,
+		Plugins:         copyPlugins(r.Plugins),
+		Upstream:        r.Upstream.DeepCopy(),
+		Timeout:         copyTimeout(r.Timeout),
+		EnableWebsocket: r.EnableWebsocket,
 	}
 	if r.URI != nil {
 		uri := *r.URI

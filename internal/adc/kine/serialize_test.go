@@ -214,3 +214,33 @@ func TestSerializeActiveOnlyNoPassiveKey(t *testing.T) {
 		t.Errorf("checks.active should be present, got %s", string(data))
 	}
 }
+
+// TestSerializeRouteEnableWebsocket verifies that a kine Route serializes the
+// enable_websocket field in the JSON shape expected by pingsix's Route schema
+// (serde field `enable_websocket`, default false).
+func TestSerializeRouteEnableWebsocket(t *testing.T) {
+	route := &Route{
+		Metadata:        adc.Metadata{ID: "test-route"},
+		URIs:            []string{"/ws"},
+		EnableWebsocket: true,
+	}
+
+	data, err := json.Marshal(route)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	jsonStr := string(data)
+	if !strings.Contains(jsonStr, "\"enable_websocket\":true") {
+		t.Errorf("expected \"enable_websocket\":true in JSON, got %s", jsonStr)
+	}
+
+	// false is the pingsix default, so the key must be omitted (omitempty)
+	route.EnableWebsocket = false
+	data, err = json.Marshal(route)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if strings.Contains(string(data), "enable_websocket") {
+		t.Errorf("enable_websocket should be omitted when false, got %s", string(data))
+	}
+}

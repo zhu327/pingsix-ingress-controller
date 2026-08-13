@@ -98,6 +98,11 @@ func convertRoute(adcRoute *adc.Route, adcSvc *adc.Service) (*Route, error) {
 		Timeout: convertTimeout(adcRoute.Timeout),
 	}
 
+	// Convert enable_websocket (ADC uses *bool, Kine uses bool defaulting to false)
+	if adcRoute.EnableWebsocket != nil {
+		kineRoute.EnableWebsocket = *adcRoute.EnableWebsocket
+	}
+
 	// Set ServiceID to reference the parent service
 	serviceID := generateServiceID(adcSvc)
 	kineRoute.ServiceID = &serviceID
