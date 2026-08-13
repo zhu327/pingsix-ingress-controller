@@ -42,6 +42,15 @@ const (
 	ActiveCheckTypeHTTPS ActiveCheckType = "https"
 )
 
+// PassiveCheckType represents passive health check types
+type PassiveCheckType string
+
+const (
+	PassiveCheckTypeTCP   PassiveCheckType = "tcp"
+	PassiveCheckTypeHTTP  PassiveCheckType = "http"
+	PassiveCheckTypeHTTPS PassiveCheckType = "https"
+)
+
 // UpstreamHashOn represents upstream hash on options
 type UpstreamHashOn string
 
@@ -202,15 +211,92 @@ func (u *Upstream) GetKey() string {
 
 // HealthCheck represents health check configuration
 type HealthCheck struct {
-	Active *ActiveCheck `json:"active,omitempty"`
+	Active  *ActiveCheck  `json:"active,omitempty"`
+	Passive *PassiveCheck `json:"passive,omitempty"`
 }
 
 // Validate validates the HealthCheck
 func (h *HealthCheck) Validate() error {
 	if h.Active != nil {
-		return h.Active.Validate()
+		if err := h.Active.Validate(); err != nil {
+			return err
+		}
+	}
+	if h.Passive != nil {
+		if err := h.Passive.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// PassiveCheck represents passive health check configuration
+type PassiveCheck struct {
+	Type      PassiveCheckType  `json:"type,omitempty"`
+	Healthy   *PassiveHealthy   `json:"healthy,omitempty"`
+	Unhealthy *PassiveUnhealthy `json:"unhealthy,omitempty"`
+}
+
+// Validate validates the PassiveCheck
+func (p *PassiveCheck) Validate() error {
+	if p.Healthy != nil {
+		if err := validatePassiveHTTPStatuses("healthy.http_statuses", p.Healthy.HTTPStatuses); err != nil {
+			return err
+		}
+		if p.Healthy.Successes > 254 {
+			return fmt.Errorf("healthy.successes cannot exceed 254, got %d", p.Healthy.Successes)
+		}
+	}
+	if p.Unhealthy != nil {
+		if err := validatePassiveHTTPStatuses("unhealthy.http_statuses", p.Unhealthy.HTTPStatuses); err != nil {
+			return err
+		}
+		if p.Unhealthy.TCPFailures > 254 {
+			return fmt.Errorf("unhealthy.tcp_failures cannot exceed 254, got %d", p.Unhealthy.TCPFailures)
+		}
+		if p.Unhealthy.Timeouts > 254 {
+			return fmt.Errorf("unhealthy.timeouts cannot exceed 254, got %d", p.Unhealthy.Timeouts)
+		}
+		if p.Unhealthy.HTTPFailures > 254 {
+			return fmt.Errorf("unhealthy.http_failures cannot exceed 254, got %d", p.Unhealthy.HTTPFailures)
+		}
+	}
+	return nil
+}
+
+// validatePassiveHTTPStatuses validates that each status code is in [200, 599]
+// and that there are no duplicates. Empty statuses are allowed (kine intentional
+// deviation: empty means use pingsix defaults).
+func validatePassiveHTTPStatuses(field string, statuses []uint32) error {
+	if len(statuses) == 0 {
+		return nil
+	}
+	seen := make(map[uint32]struct{}, len(statuses))
+	for _, status := range statuses {
+		if status < 200 || status > 599 {
+			return fmt.Errorf("%s status code %d out of range [200, 599]", field, status)
+		}
+		if _, ok := seen[status]; ok {
+			return fmt.Errorf("%s contains duplicate status code %d", field, status)
+		}
+		seen[status] = struct{}{}
+	}
+	return nil
+}
+
+// convertPassiveCheckType converts ADC passive check type to Kine PassiveCheckType,
+// normalizing empty/unknown values to http (matching pingsix default).
+func convertPassiveCheckType(checkType string) PassiveCheckType {
+	switch checkType {
+	case "tcp":
+		return PassiveCheckTypeTCP
+	case "http":
+		return PassiveCheckTypeHTTP
+	case "https":
+		return PassiveCheckTypeHTTPS
+	default:
+		return PassiveCheckTypeHTTP
+	}
 }
 
 // ActiveCheck represents active health check configuration
@@ -253,6 +339,20 @@ func (a *ActiveCheck) GetHTTPPath() string {
 // GetHTTPSVerifyCertificate returns the HTTPS verify certificate with default value
 func (a *ActiveCheck) GetHTTPSVerifyCertificate() bool {
 	return a.HTTPSVerifyCertificate // default is true in the original code
+}
+
+// PassiveHealthy represents passive healthy check configuration
+type PassiveHealthy struct {
+	HTTPStatuses []uint32 `json:"http_statuses,omitempty"`
+	Successes    uint32   `json:"successes,omitempty"`
+}
+
+// PassiveUnhealthy represents passive unhealthy check configuration
+type PassiveUnhealthy struct {
+	HTTPStatuses []uint32 `json:"http_statuses,omitempty"`
+	TCPFailures  uint32   `json:"tcp_failures,omitempty"`
+	Timeouts     uint32   `json:"timeouts,omitempty"`
+	HTTPFailures uint32   `json:"http_failures,omitempty"`
 }
 
 // Health represents healthy check configuration

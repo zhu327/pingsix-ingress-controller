@@ -248,47 +248,70 @@ func convertTimeout(adcTimeout *adc.Timeout) *Timeout {
 
 // convertHealthCheck converts ADC health check to Kine health check
 func convertHealthCheck(adcCheck *adc.UpstreamHealthCheck) *HealthCheck {
-	if adcCheck == nil || adcCheck.Active == nil {
+	if adcCheck == nil || (adcCheck.Active == nil && adcCheck.Passive == nil) {
 		return nil
 	}
 
-	kineCheck := &HealthCheck{
-		Active: &ActiveCheck{
+	kineCheck := &HealthCheck{}
+
+	if adcCheck.Active != nil {
+		kineCheck.Active = &ActiveCheck{
 			Type:       convertActiveCheckType(adcCheck.Active.Type),
 			Timeout:    uint32(adcCheck.Active.Timeout),
 			HTTPPath:   adcCheck.Active.HTTPPath,
 			ReqHeaders: copyStringSlice(adcCheck.Active.HTTPRequestHeaders),
-		},
+		}
+
+		// Convert host
+		if adcCheck.Active.Host != "" {
+			kineCheck.Active.Host = &adcCheck.Active.Host
+		}
+
+		// Convert port
+		if adcCheck.Active.Port != 0 {
+			port := uint32(adcCheck.Active.Port)
+			kineCheck.Active.Port = &port
+		}
+
+		// Convert HTTPS verify certificate
+		kineCheck.Active.HTTPSVerifyCertificate = adcCheck.Active.HTTPSVerifyCert
+
+		// Convert healthy
+		kineCheck.Active.Healthy = &Health{
+			Interval:     uint32(adcCheck.Active.Healthy.Interval),
+			HTTPStatuses: convertIntSliceToUint32(adcCheck.Active.Healthy.HTTPStatuses),
+			Successes:    uint32(adcCheck.Active.Healthy.Successes),
+		}
+
+		// Convert unhealthy
+		kineCheck.Active.Unhealthy = &Unhealthy{
+			HTTPFailures: uint32(adcCheck.Active.Unhealthy.HTTPFailures),
+			TCPFailures:  uint32(adcCheck.Active.Unhealthy.TCPFailures),
+		}
 	}
 
-	// Convert host
-	if adcCheck.Active.Host != "" {
-		kineCheck.Active.Host = &adcCheck.Active.Host
-	}
-
-	// Convert port
-	if adcCheck.Active.Port != 0 {
-		port := uint32(adcCheck.Active.Port)
-		kineCheck.Active.Port = &port
-	}
-
-	// Convert HTTPS verify certificate
-	kineCheck.Active.HTTPSVerifyCertificate = adcCheck.Active.HTTPSVerifyCert
-
-	// Convert healthy
-	kineCheck.Active.Healthy = &Health{
-		Interval:     uint32(adcCheck.Active.Healthy.Interval),
-		HTTPStatuses: convertIntSliceToUint32(adcCheck.Active.Healthy.HTTPStatuses),
-		Successes:    uint32(adcCheck.Active.Healthy.Successes),
-	}
-
-	// Convert unhealthy
-	kineCheck.Active.Unhealthy = &Unhealthy{
-		HTTPFailures: uint32(adcCheck.Active.Unhealthy.HTTPFailures),
-		TCPFailures:  uint32(adcCheck.Active.Unhealthy.TCPFailures),
+	if adcCheck.Passive != nil {
+		kineCheck.Passive = convertPassiveCheck(adcCheck.Passive)
 	}
 
 	return kineCheck
+}
+
+// convertPassiveCheck converts ADC passive health check to Kine passive health check
+func convertPassiveCheck(adcPassive *adc.UpstreamPassiveHealthCheck) *PassiveCheck {
+	return &PassiveCheck{
+		Type: convertPassiveCheckType(adcPassive.Type),
+		Healthy: &PassiveHealthy{
+			HTTPStatuses: convertIntSliceToUint32(adcPassive.Healthy.HTTPStatuses),
+			Successes:    uint32(adcPassive.Healthy.Successes),
+		},
+		Unhealthy: &PassiveUnhealthy{
+			HTTPStatuses: convertIntSliceToUint32(adcPassive.Unhealthy.HTTPStatuses),
+			TCPFailures:  uint32(adcPassive.Unhealthy.TCPFailures),
+			Timeouts:     uint32(adcPassive.Unhealthy.Timeouts),
+			HTTPFailures: uint32(adcPassive.Unhealthy.HTTPFailures),
+		},
+	}
 }
 
 // convertActiveCheckType converts ADC active check type to Kine ActiveCheckType

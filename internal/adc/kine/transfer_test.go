@@ -1323,3 +1323,185 @@ func TestTransferGlobalRulePluginOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestConvertHealthCheckPassiveOnly(t *testing.T) {
+	adcCheck := &adc.UpstreamHealthCheck{
+		Passive: &adc.UpstreamPassiveHealthCheck{
+			Type: "http",
+			Healthy: adc.UpstreamPassiveHealthCheckHealthy{
+				HTTPStatuses: []int{200, 201},
+				Successes:    5,
+			},
+			Unhealthy: adc.UpstreamPassiveHealthCheckUnhealthy{
+				HTTPStatuses: []int{500, 503},
+				HTTPFailures: 5,
+				TCPFailures:  2,
+				Timeouts:     7,
+			},
+		},
+	}
+
+	result := convertHealthCheck(adcCheck)
+
+	if result == nil {
+		t.Fatal("Checks should not be nil for passive-only config")
+	}
+	if result.Active != nil {
+		t.Errorf("Active should be nil for passive-only config, got %+v", result.Active)
+	}
+	if result.Passive == nil {
+		t.Fatal("Passive should not be nil for passive-only config")
+	}
+	if result.Passive.Type != PassiveCheckTypeHTTP {
+		t.Errorf("Expected passive type http, got %s", result.Passive.Type)
+	}
+	if result.Passive.Healthy == nil {
+		t.Fatal("Passive.Healthy should not be nil")
+	}
+	if len(result.Passive.Healthy.HTTPStatuses) != 2 || result.Passive.Healthy.HTTPStatuses[0] != 200 || result.Passive.Healthy.HTTPStatuses[1] != 201 {
+		t.Errorf("Expected healthy http_statuses [200 201], got %v", result.Passive.Healthy.HTTPStatuses)
+	}
+	if result.Passive.Healthy.Successes != 5 {
+		t.Errorf("Expected healthy successes 5, got %d", result.Passive.Healthy.Successes)
+	}
+	if result.Passive.Unhealthy == nil {
+		t.Fatal("Passive.Unhealthy should not be nil")
+	}
+	if len(result.Passive.Unhealthy.HTTPStatuses) != 2 || result.Passive.Unhealthy.HTTPStatuses[0] != 500 || result.Passive.Unhealthy.HTTPStatuses[1] != 503 {
+		t.Errorf("Expected unhealthy http_statuses [500 503], got %v", result.Passive.Unhealthy.HTTPStatuses)
+	}
+	if result.Passive.Unhealthy.HTTPFailures != 5 {
+		t.Errorf("Expected unhealthy http_failures 5, got %d", result.Passive.Unhealthy.HTTPFailures)
+	}
+	if result.Passive.Unhealthy.TCPFailures != 2 {
+		t.Errorf("Expected unhealthy tcp_failures 2, got %d", result.Passive.Unhealthy.TCPFailures)
+	}
+	if result.Passive.Unhealthy.Timeouts != 7 {
+		t.Errorf("Expected unhealthy timeouts 7, got %d", result.Passive.Unhealthy.Timeouts)
+	}
+}
+
+func TestConvertHealthCheckActiveAndPassive(t *testing.T) {
+	adcCheck := &adc.UpstreamHealthCheck{
+		Active: &adc.UpstreamActiveHealthCheck{
+			Type:     "https",
+			Timeout:  5,
+			HTTPPath: "/health",
+			Healthy: adc.UpstreamActiveHealthCheckHealthy{
+				Interval: 10,
+				UpstreamPassiveHealthCheckHealthy: adc.UpstreamPassiveHealthCheckHealthy{
+					HTTPStatuses: []int{200, 201},
+					Successes:    3,
+				},
+			},
+			Unhealthy: adc.UpstreamActiveHealthCheckUnhealthy{
+				UpstreamPassiveHealthCheckUnhealthy: adc.UpstreamPassiveHealthCheckUnhealthy{
+					HTTPFailures: 5,
+					TCPFailures:  2,
+				},
+			},
+		},
+		Passive: &adc.UpstreamPassiveHealthCheck{
+			Type: "http",
+			Healthy: adc.UpstreamPassiveHealthCheckHealthy{
+				HTTPStatuses: []int{200},
+				Successes:    5,
+			},
+			Unhealthy: adc.UpstreamPassiveHealthCheckUnhealthy{
+				HTTPFailures: 4,
+				TCPFailures:  3,
+				Timeouts:     6,
+			},
+		},
+	}
+
+	result := convertHealthCheck(adcCheck)
+
+	if result == nil {
+		t.Fatal("Checks should not be nil")
+	}
+	if result.Active == nil {
+		t.Fatal("Active should not be nil")
+	}
+	if result.Active.Type != ActiveCheckTypeHTTPS {
+		t.Errorf("Expected active type https, got %s", result.Active.Type)
+	}
+	if result.Passive == nil {
+		t.Fatal("Passive should not be nil (regression: passive silently dropped when active+passive coexist)")
+	}
+	if result.Passive.Type != PassiveCheckTypeHTTP {
+		t.Errorf("Expected passive type http, got %s", result.Passive.Type)
+	}
+	if result.Passive.Healthy == nil || result.Passive.Healthy.Successes != 5 {
+		t.Errorf("Expected passive healthy successes 5, got %+v", result.Passive.Healthy)
+	}
+	if result.Passive.Unhealthy == nil ||
+		result.Passive.Unhealthy.HTTPFailures != 4 ||
+		result.Passive.Unhealthy.TCPFailures != 3 ||
+		result.Passive.Unhealthy.Timeouts != 6 {
+		t.Errorf("Expected passive unhealthy {4 3 6}, got %+v", result.Passive.Unhealthy)
+	}
+}
+
+func TestConvertHealthCheckNil(t *testing.T) {
+	if result := convertHealthCheck(nil); result != nil {
+		t.Errorf("Expected nil for nil checks, got %+v", result)
+	}
+	if result := convertHealthCheck(&adc.UpstreamHealthCheck{}); result != nil {
+		t.Errorf("Expected nil for empty checks, got %+v", result)
+	}
+}
+
+func TestConvertHealthCheckPassiveTypeNormalization(t *testing.T) {
+	tests := []struct {
+		name     string
+		inType   string
+		wantType PassiveCheckType
+	}{
+		{name: "empty normalizes to http", inType: "", wantType: PassiveCheckTypeHTTP},
+		{name: "http", inType: "http", wantType: PassiveCheckTypeHTTP},
+		{name: "https", inType: "https", wantType: PassiveCheckTypeHTTPS},
+		{name: "tcp", inType: "tcp", wantType: PassiveCheckTypeTCP},
+		{name: "unknown normalizes to http", inType: "grpc", wantType: PassiveCheckTypeHTTP},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adcCheck := &adc.UpstreamHealthCheck{
+				Passive: &adc.UpstreamPassiveHealthCheck{Type: tt.inType},
+			}
+			result := convertHealthCheck(adcCheck)
+			if result == nil || result.Passive == nil {
+				t.Fatal("Passive should not be nil")
+			}
+			if result.Passive.Type != tt.wantType {
+				t.Errorf("Expected passive type %s, got %s", tt.wantType, result.Passive.Type)
+			}
+		})
+	}
+}
+
+func TestConvertHealthCheckPassiveZeroValues(t *testing.T) {
+	adcCheck := &adc.UpstreamHealthCheck{
+		Passive: &adc.UpstreamPassiveHealthCheck{},
+	}
+
+	result := convertHealthCheck(adcCheck)
+
+	if result == nil || result.Passive == nil {
+		t.Fatal("Passive should not be nil")
+	}
+	if result.Passive.Healthy == nil {
+		t.Fatal("Passive.Healthy should be non-nil even with zero values")
+	}
+	if result.Passive.Unhealthy == nil {
+		t.Fatal("Passive.Unhealthy should be non-nil even with zero values")
+	}
+	if result.Passive.Healthy.Successes != 0 || len(result.Passive.Healthy.HTTPStatuses) != 0 {
+		t.Errorf("Expected zero healthy values, got %+v", result.Passive.Healthy)
+	}
+	if result.Passive.Unhealthy.HTTPFailures != 0 || result.Passive.Unhealthy.TCPFailures != 0 ||
+		result.Passive.Unhealthy.Timeouts != 0 || len(result.Passive.Unhealthy.HTTPStatuses) != 0 {
+		t.Errorf("Expected zero unhealthy values, got %+v", result.Passive.Unhealthy)
+	}
+}
