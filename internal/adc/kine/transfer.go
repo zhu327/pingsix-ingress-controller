@@ -274,7 +274,7 @@ func convertHealthCheck(adcCheck *adc.UpstreamHealthCheck) *HealthCheck {
 		}
 
 		// Convert HTTPS verify certificate
-		kineCheck.Active.HTTPSVerifyCertificate = adcCheck.Active.HTTPSVerifyCert
+		kineCheck.Active.HTTPSVerifyCertificate = adcCheck.Active.HTTPSVerifyCertificate
 
 		// Convert healthy
 		kineCheck.Active.Healthy = &Health{

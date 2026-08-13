@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/incubator4/go-resty-expr/expr"
-	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const (
@@ -60,6 +59,23 @@ type Resources struct {
 	PluginMetadata PluginMetadata   `json:"plugin_metadata,omitempty" yaml:"plugin_metadata,omitempty"`
 	Services       []*Service       `json:"services,omitempty" yaml:"services,omitempty"`
 	SSLs           []*SSL           `json:"ssls,omitempty" yaml:"ssls,omitempty"`
+}
+
+// MarshalLog implements logr.Marshaler so logging Resources emits only counts,
+// never the secret-bearing bodies (SSL private keys, consumer credentials).
+// It affects logging only, not the JSON sent to the data plane.
+func (r *Resources) MarshalLog() any {
+	if r == nil {
+		return nil
+	}
+	return map[string]int{
+		"consumerGroups": len(r.ConsumerGroups),
+		"consumers":      len(r.Consumers),
+		"globalRules":    len(r.GlobalRules),
+		"pluginMetadata": len(r.PluginMetadata),
+		"services":       len(r.Services),
+		"ssls":           len(r.SSLs),
+	}
 }
 
 type GlobalRule Plugins
@@ -199,16 +215,16 @@ type ClientTLS struct {
 // UpstreamActiveHealthCheck defines the active upstream health check configuration.
 // +k8s:deepcopy-gen=true
 type UpstreamActiveHealthCheck struct {
-	Type               string                             `json:"type,omitempty" yaml:"type,omitempty"`
-	Timeout            int                                `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	Concurrency        int                                `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
-	Host               string                             `json:"host,omitempty" yaml:"host,omitempty"`
-	Port               int32                              `json:"port,omitempty" yaml:"port,omitempty"`
-	HTTPPath           string                             `json:"http_path,omitempty" yaml:"http_path,omitempty"`
-	HTTPSVerifyCert    bool                               `json:"https_verify_cert,omitempty" yaml:"https_verify_cert,omitempty"`
-	HTTPRequestHeaders []string                           `json:"req_headers,omitempty" yaml:"req_headers,omitempty"`
-	Healthy            UpstreamActiveHealthCheckHealthy   `json:"healthy,omitempty" yaml:"healthy,omitempty"`
-	Unhealthy          UpstreamActiveHealthCheckUnhealthy `json:"unhealthy,omitempty" yaml:"unhealthy,omitempty"`
+	Type                   string                             `json:"type,omitempty" yaml:"type,omitempty"`
+	Timeout                int                                `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Concurrency            int                                `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	Host                   string                             `json:"host,omitempty" yaml:"host,omitempty"`
+	Port                   int32                              `json:"port,omitempty" yaml:"port,omitempty"`
+	HTTPPath               string                             `json:"http_path,omitempty" yaml:"http_path,omitempty"`
+	HTTPSVerifyCertificate bool                               `json:"https_verify_certificate,omitempty" yaml:"https_verify_certificate,omitempty"`
+	HTTPRequestHeaders     []string                           `json:"req_headers,omitempty" yaml:"req_headers,omitempty"`
+	Healthy                UpstreamActiveHealthCheckHealthy   `json:"healthy,omitempty" yaml:"healthy,omitempty"`
+	Unhealthy              UpstreamActiveHealthCheckUnhealthy `json:"unhealthy,omitempty" yaml:"unhealthy,omitempty"`
 }
 
 // UpstreamPassiveHealthCheck defines the passive health check configuration for an upstream.
@@ -697,12 +713,22 @@ const (
 )
 
 type SyncResult struct {
-	Status         string       `json:"status"`
-	TotalResources int          `json:"total_resources"`
-	SuccessCount   int          `json:"success_count"`
-	FailedCount    int          `json:"failed_count"`
-	Success        []SyncStatus `json:"success"`
-	Failed         []SyncStatus `json:"failed"`
+	Status         string           `json:"status"`
+	TotalResources int              `json:"total_resources"`
+	SuccessCount   int              `json:"success_count"`
+	FailedCount    int              `json:"failed_count"`
+	Success        []SyncStatus     `json:"success"`
+	Failed         []SyncStatus     `json:"failed"`
+	EndpointStatus []EndpointStatus `json:"endpoint_status,omitempty"`
+}
+
+// EndpointStatus represents the synchronization status of an APISIX standalone endpoint.
+// This is only used in apisix-standalone mode where endpoint-level status is reported
+// instead of resource-level status.
+type EndpointStatus struct {
+	Server  string `json:"server"`
+	Success bool   `json:"success"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 type SyncStatus struct {
@@ -784,6 +810,11 @@ type Config struct {
 	Token       string
 	TlsVerify   bool
 	BackendType string
+
+	// BypassCache makes the ADC server drop the in-memory baseline it holds for this
+	// cacheKey and re-derive it from the data plane before computing the diff. It is a
+	// per-request flag set on the sync path, not part of the translated configuration.
+	BypassCache bool
 }
 
 // MarshalJSON implements custom JSON marshaling for adcConfig
@@ -810,22 +841,11 @@ var (
 	}
 )
 
-// ComposeUpstreamName uses namespace, name, subset (optional), port, resolveGranularity info to compose
+// ComposeUpstreamName uses namespace, name, ruleIndex, backendIndex, serviceName info to compose
 // the upstream name.
-// the resolveGranularity is not composited in the upstream name when it is endpoint.
-// ref: https://github.com/apache/apisix-ingress-controller/blob/10059afe3e84b693cc61e6df7a0040890a9d16eb/pkg/types/apisix/v1/types.go#L595-L598
-func ComposeUpstreamName(namespace, name, subset string, port intstr.IntOrString, resolveGranularity string) string {
-	pstr := port.String()
-	// FIXME Use sync.Pool to reuse this buffer if the upstream
-	// name composing code path is hot.
+func ComposeUpstreamName(namespace, name, ruleIndex, backendIndex string) string {
 	var p []byte
-	plen := len(namespace) + len(name) + len(pstr) + 2
-	if subset != "" {
-		plen = plen + len(subset) + 1
-	}
-	if resolveGranularity == ResolveGranularity.Service {
-		plen = plen + len(resolveGranularity) + 1
-	}
+	plen := len(namespace) + len(name) + len(ruleIndex) + len(backendIndex) + 3
 
 	p = make([]byte, 0, plen)
 	buf := bytes.NewBuffer(p)
@@ -833,15 +853,9 @@ func ComposeUpstreamName(namespace, name, subset string, port intstr.IntOrString
 	buf.WriteByte('_')
 	buf.WriteString(name)
 	buf.WriteByte('_')
-	if subset != "" {
-		buf.WriteString(subset)
-		buf.WriteByte('_')
-	}
-	buf.WriteString(pstr)
-	if resolveGranularity == ResolveGranularity.Service {
-		buf.WriteByte('_')
-		buf.WriteString(resolveGranularity)
-	}
+	buf.WriteString(ruleIndex)
+	buf.WriteByte('_')
+	buf.WriteString(backendIndex)
 
 	return buf.String()
 }

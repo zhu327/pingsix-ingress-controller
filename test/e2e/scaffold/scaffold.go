@@ -86,10 +86,10 @@ type Scaffold struct {
 }
 
 type Tunnels struct {
-	HTTP  *k8s.Tunnel
-	HTTPS *k8s.Tunnel
-	TCP   *k8s.Tunnel
-	TLS   *k8s.Tunnel
+	HTTP  Tunnel
+	HTTPS Tunnel
+	TCP   Tunnel
+	TLS   Tunnel
 }
 
 func (t *Tunnels) Close() {
@@ -140,7 +140,7 @@ func (s *Scaffold) AdminKey() string {
 // NewScaffold creates an e2e test scaffold.
 func NewScaffold(o Options) *Scaffold {
 	if o.Name == "" {
-		o.Name = "default"
+		o.Name = defaultProfileName
 	}
 	if o.Kubeconfig == "" {
 		o.Kubeconfig = GetKubeconfig()
@@ -212,7 +212,7 @@ func (s *Scaffold) NewAPISIXClient() *httpexpect.Expect {
 func (s *Scaffold) NewAPISIXClientOnTCPPort() *httpexpect.Expect {
 	u := url.URL{
 		Scheme: "http",
-		Host:   s.apisixTunnels.TCP.Endpoint(),
+		Host:   s.apisixTCPEndpoint(),
 	}
 	return httpexpect.WithConfig(httpexpect.Config{
 		BaseURL: u.String(),
@@ -238,7 +238,15 @@ func (s *Scaffold) GetAPISIXHTTPSEndpoint() string {
 }
 
 func (s *Scaffold) GetAPISIXTCPEndpoint() string {
-	return s.apisixTunnels.TCP.Endpoint()
+	return s.apisixTCPEndpoint()
+}
+
+// apisixTCPEndpoint returns the local TCP tunnel address forced to IPv4.
+// terratest's Endpoint() yields "localhost:<port>", which resolves to ::1
+// first; the client-go port-forward is not guaranteed to bind ::1, so raw TCP
+// dials (e.g. the MQTT client, net.Dial) fail with "connection refused" on IPv6.
+func (s *Scaffold) apisixTCPEndpoint() string {
+	return strings.Replace(s.apisixTunnels.TCP.Endpoint(), "localhost", "127.0.0.1", 1)
 }
 
 func (s *Scaffold) UpdateNamespace(ns string) {
@@ -272,7 +280,7 @@ func (s *Scaffold) NewAPISIXHttpsClient(host string) *httpexpect.Expect {
 func (s *Scaffold) NewAPISIXClientWithTCPProxy() *httpexpect.Expect {
 	u := url.URL{
 		Scheme: apiv2.SchemeHTTP,
-		Host:   s.apisixTunnels.TCP.Endpoint(),
+		Host:   s.apisixTCPEndpoint(),
 	}
 	return httpexpect.WithConfig(httpexpect.Config{
 		BaseURL: u.String(),
@@ -311,6 +319,47 @@ func (s *Scaffold) NewAPISIXClientWithTLSProxy(host string) *httpexpect.Expect {
 			httpexpect.NewAssertReporter(s.GinkgoT),
 		),
 	})
+}
+
+// NewAPISIXClientForPort creates an HTTP client for a specific APISIX port.
+// For built-in ports (80, 443, 9100), it reuses the existing helpers/tunnels.
+// For any other port, it creates a new tunnel for that call.
+func (s *Scaffold) NewAPISIXClientForPort(port int) (*httpexpect.Expect, error) {
+	// Check if we can reuse existing tunnels
+	switch port {
+	case 80:
+		return s.NewAPISIXClient(), nil
+	case 443:
+		return s.NewAPISIXHttpsClient(""), nil
+	case 9100:
+		return s.NewAPISIXClientOnTCPPort(), nil
+	}
+
+	// Create new tunnel for custom port
+	serviceName := s.dataplaneService.Name
+	tunnel := k8s.NewTunnel(s.kubectlOptions, k8s.ResourceTypeService, serviceName, 0, port)
+	if err := tunnel.ForwardPortE(s.t); err != nil {
+		return nil, fmt.Errorf("failed to create tunnel for port %d: %w", port, err)
+	}
+	s.addFinalizers(tunnel.Close)
+
+	u := url.URL{
+		Scheme: "http",
+		Host:   tunnel.Endpoint(),
+	}
+	return httpexpect.WithConfig(httpexpect.Config{
+		BaseURL: u.String(),
+		Client: &http.Client{
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+			Timeout:   3 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		Reporter: httpexpect.NewAssertReporter(
+			httpexpect.NewAssertReporter(GinkgoT()),
+		),
+	}), nil
 }
 
 func (s *Scaffold) DefaultDataplaneResource() DataplaneResource {
@@ -421,8 +470,6 @@ func (s *Scaffold) createDataplaneTunnels(
 		0, httpPort)
 	httpsTunnel := k8s.NewTunnel(kubectlOpts, k8s.ResourceTypeService, serviceName,
 		0, httpsPort)
-	tcpTunnel := k8s.NewTunnel(kubectlOpts, k8s.ResourceTypeService, serviceName,
-		0, tcpPort)
 	tlsTunnel := k8s.NewTunnel(kubectlOpts, k8s.ResourceTypeService, serviceName,
 		0, tlsPort)
 
@@ -436,7 +483,9 @@ func (s *Scaffold) createDataplaneTunnels(
 	}
 	tunnels.HTTPS = httpsTunnel
 
-	if err := tcpTunnel.ForwardPortE(s.t); err != nil {
+	// The raw-TCP stream port uses a WebSocket-capable tunnel; see wsTunnel.
+	tcpTunnel, err := newWebsocketServiceTunnel(s.t, kubectlOpts, serviceName, tcpPort)
+	if err != nil {
 		return nil, err
 	}
 	tunnels.TCP = tcpTunnel

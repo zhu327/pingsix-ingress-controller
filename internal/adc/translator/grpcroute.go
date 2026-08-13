@@ -30,6 +30,7 @@ import (
 	"github.com/apache/apisix-ingress-controller/internal/controller/label"
 	"github.com/apache/apisix-ingress-controller/internal/id"
 	"github.com/apache/apisix-ingress-controller/internal/provider"
+	sslutils "github.com/apache/apisix-ingress-controller/internal/ssl"
 	internaltypes "github.com/apache/apisix-ingress-controller/internal/types"
 )
 
@@ -158,6 +159,9 @@ func (t *Translator) TranslateGRPCRoute(tctx *provider.TranslateContext, grpcRou
 			hosts = append(hosts, string(*listener.Hostname))
 		}
 	}
+	// the listener hostnames can repeat what the route already declares, and the APISIX
+	// service schema requires unique hosts
+	hosts = sslutils.NormalizeHosts(hosts)
 
 	rules := grpcRoute.Spec.Rules
 
@@ -192,7 +196,7 @@ func (t *Translator) TranslateGRPCRoute(tctx *provider.TranslateContext, grpcRou
 				continue
 			}
 
-			t.AttachBackendTrafficPolicyToUpstream(backend.BackendRef, tctx.BackendTrafficPolicies, upstream)
+			t.AttachBackendTrafficPolicyToUpstream(backend.BackendRef, tctx.BackendTrafficPolicies, upstream, tctx.Services)
 			upstream.Nodes = upNodes
 
 			var (
@@ -205,7 +209,7 @@ func (t *Translator) TranslateGRPCRoute(tctx *provider.TranslateContext, grpcRou
 				kind = string(*backend.Kind)
 			}
 			if backend.Port != nil {
-				port = int32(*backend.Port)
+				port = *backend.Port
 			}
 			namespace := string(*backend.Namespace)
 			name := string(backend.Name)
@@ -308,6 +312,20 @@ func (t *Translator) TranslateGRPCRoute(tctx *provider.TranslateContext, grpcRou
 
 			routes = append(routes, route)
 		}
+
+		// Hostname-less listener ports decide whether a server_port var is needed;
+		// hostname listeners are isolated by host, not port. When it is added, match
+		// on every targeted listener port so a route attached to both a hostname-less
+		// and a hostname listener is not dropped on the hostname port.
+		listenerPorts := collectServerPortMatchPorts(tctx.Listeners)
+
+		if t.shouldInjectServerPortVars(tctx.HasExplicitListenerMatch, listenerPorts) {
+			matchPorts := allListenerPorts(tctx.Listeners)
+			for _, route := range routes {
+				addServerPortVars(route, matchPorts)
+			}
+		}
+
 		service.Routes = routes
 
 		result.Services = append(result.Services, service)

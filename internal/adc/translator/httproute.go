@@ -20,6 +20,7 @@ package translator
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -35,6 +36,7 @@ import (
 	"github.com/apache/apisix-ingress-controller/internal/controller/label"
 	"github.com/apache/apisix-ingress-controller/internal/id"
 	"github.com/apache/apisix-ingress-controller/internal/provider"
+	sslutils "github.com/apache/apisix-ingress-controller/internal/ssl"
 	internaltypes "github.com/apache/apisix-ingress-controller/internal/types"
 )
 
@@ -190,7 +192,9 @@ func (t *Translator) fillPluginFromHTTPCORSFilter(plugins adctypes.Plugins, cors
 		}
 		plugin.ExposeHeaders = strings.Join(exposeHeaders, ",")
 	}
-	plugin.AllowCredential = bool(cors.AllowCredentials)
+	if cors.AllowCredentials != nil {
+		plugin.AllowCredential = *cors.AllowCredentials
+	}
 }
 
 func (t *Translator) fillPluginFromHTTPRequestHeaderFilter(plugins adctypes.Plugins, reqHeaderModifier *gatewayv1.HTTPHeaderFilter) {
@@ -420,6 +424,12 @@ func (t *Translator) translateBackendRef(tctx *provider.TranslateContext, ref ga
 		port := 80
 		if ref.Port != nil {
 			port = int(*ref.Port)
+			for _, p := range service.Spec.Ports {
+				if int(p.Port) == port {
+					protocol = ptr.Deref(p.AppProtocol, "")
+					break
+				}
+			}
 		}
 		return adctypes.UpstreamNodes{
 			{
@@ -524,6 +534,155 @@ func calculateHTTPRoutePriority(match *gatewayv1.HTTPRouteMatch, ruleIndex int, 
 	return priority
 }
 
+// ruleProducesResponse reports whether the rule answers requests on its own,
+// without a backend — currently a RequestRedirect filter. Such a rule is valid
+// with no backendRefs and must not be turned into a fault-injection 500.
+func ruleProducesResponse(rule gatewayv1.HTTPRouteRule) bool {
+	for _, f := range rule.Filters {
+		if f.Type == gatewayv1.HTTPRouteFilterRequestRedirect {
+			return true
+		}
+	}
+	return false
+}
+
+// translateBackendsToUpstreams processes the BackendRefs of an HTTPRouteRule,
+// builds upstreams, assigns them to the service (single upstream or traffic-split
+// plugin for multiple), and injects fault-injection on backend errors.
+func (t *Translator) translateBackendsToUpstreams(
+	tctx *provider.TranslateContext,
+	rule gatewayv1.HTTPRouteRule,
+	httpRoute *gatewayv1.HTTPRoute,
+	service *adctypes.Service,
+) (enableWebsocket *bool, backendErr error) {
+	upstreams := make([]*adctypes.Upstream, 0)
+	weightedUpstreams := make([]adctypes.TrafficSplitConfigRuleWeightedUpstream, 0)
+
+	for _, backend := range rule.BackendRefs {
+		if backend.Namespace == nil {
+			namespace := gatewayv1.Namespace(httpRoute.Namespace)
+			backend.Namespace = &namespace
+		}
+		upstream := adctypes.NewDefaultUpstream()
+		upNodes, protocol, err := t.translateBackendRef(tctx, backend.BackendRef, DefaultEndpointFilter)
+		if err != nil {
+			backendErr = err
+			continue
+		}
+		if len(upNodes) == 0 {
+			continue
+		}
+		if protocol == internaltypes.AppProtocolWS || protocol == internaltypes.AppProtocolWSS {
+			enableWebsocket = ptr.To(true)
+		}
+
+		t.AttachBackendTrafficPolicyToUpstream(backend.BackendRef, tctx.BackendTrafficPolicies, upstream, tctx.Services)
+		upstream.Nodes = upNodes
+		if upstream.Scheme == "" {
+			upstream.Scheme = appProtocolToUpstreamScheme(protocol)
+		}
+		var (
+			kind string
+			port int32
+		)
+		if backend.Kind == nil {
+			kind = internaltypes.KindService
+		} else {
+			kind = string(*backend.Kind)
+		}
+		if backend.Port != nil {
+			port = *backend.Port
+		}
+		namespace := string(*backend.Namespace)
+		name := string(backend.Name)
+		upstreamName := adctypes.ComposeUpstreamNameForBackendRef(kind, namespace, name, port)
+		upstream.Name = upstreamName
+		upstream.ID = id.GenID(upstreamName)
+		upstreams = append(upstreams, upstream)
+	}
+
+	// Handle multiple backends with traffic-split plugin
+	if len(upstreams) == 0 {
+		// Create a default upstream if no valid backends
+		service.Upstream = adctypes.NewDefaultUpstream()
+	} else if len(upstreams) == 1 {
+		// Single backend - use directly as service upstream
+		service.Upstream = upstreams[0]
+		// remove the id and name of the service.upstream, adc schema does not need id and name for it
+		service.Upstream.ID = ""
+		service.Upstream.Name = ""
+	} else {
+		// Multiple backends - use traffic-split plugin
+		service.Upstream = upstreams[0]
+		// remove the id and name of the service.upstream, adc schema does not need id and name for it
+		service.Upstream.ID = ""
+		service.Upstream.Name = ""
+
+		upstreams = upstreams[1:]
+
+		if len(upstreams) > 0 {
+			service.Upstreams = upstreams
+		}
+
+		// Set weight in traffic-split for the default upstream
+		weight := apiv2.DefaultWeight
+		if rule.BackendRefs[0].Weight != nil {
+			weight = int(*rule.BackendRefs[0].Weight)
+		}
+		weightedUpstreams = append(weightedUpstreams, adctypes.TrafficSplitConfigRuleWeightedUpstream{
+			Weight: weight,
+		})
+
+		// Set other upstreams in traffic-split using upstream_id
+		for i, upstream := range upstreams {
+			weight := apiv2.DefaultWeight
+			// get weight from the backend refs starting from the second backend
+			if i+1 < len(rule.BackendRefs) && rule.BackendRefs[i+1].Weight != nil {
+				weight = int(*rule.BackendRefs[i+1].Weight)
+			}
+			weightedUpstreams = append(weightedUpstreams, adctypes.TrafficSplitConfigRuleWeightedUpstream{
+				UpstreamID: upstream.ID,
+				Weight:     weight,
+			})
+		}
+
+		if len(weightedUpstreams) > 0 {
+			if service.Plugins == nil {
+				service.Plugins = make(map[string]any)
+			}
+			service.Plugins["traffic-split"] = &adctypes.TrafficSplitConfig{
+				Rules: []adctypes.TrafficSplitConfigRule{
+					{
+						WeightedUpstreams: weightedUpstreams,
+					},
+				},
+			}
+		}
+	}
+
+	// A rule whose backendRefs are omitted/empty, or whose backendRefs all fail
+	// to resolve, must explicitly respond with 500 (Gateway API). Exceptions:
+	//   - a rule that produces its own response (e.g. a RequestRedirect filter)
+	//     is valid without backendRefs; the filter answers, so it must not be
+	//     turned into a 500.
+	//   - a backend that resolves but currently has no ready endpoints is left to
+	//     the upstream's own "no healthy nodes" handling (503).
+	noUsableBackend := backendErr != nil || (len(rule.BackendRefs) == 0 && !ruleProducesResponse(rule))
+	if noUsableBackend && (service.Upstream == nil || len(service.Upstream.Nodes) == 0) {
+		if service.Plugins == nil {
+			service.Plugins = make(map[string]any)
+		}
+		service.Plugins["fault-injection"] = map[string]any{
+			"abort": map[string]any{
+				"http_status": 500,
+				"body":        "No existing backendRef provided",
+			},
+		}
+	}
+
+	return enableWebsocket, backendErr
+}
+
 func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRoute *gatewayv1.HTTPRoute) (*TranslateResult, error) {
 	result := &TranslateResult{}
 
@@ -531,6 +690,7 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 	for _, hostname := range httpRoute.Spec.Hostnames {
 		hosts = append(hosts, string(hostname))
 	}
+	hosts = sslutils.NormalizeHosts(hosts)
 
 	rules := httpRoute.Spec.Rules
 
@@ -544,128 +704,7 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 		service.ID = id.GenID(service.Name)
 		service.Hosts = hosts
 
-		var (
-			upstreams         = make([]*adctypes.Upstream, 0)
-			weightedUpstreams = make([]adctypes.TrafficSplitConfigRuleWeightedUpstream, 0)
-			backendErr        error
-			enableWebsocket   *bool
-		)
-
-		for _, backend := range rule.BackendRefs {
-			if backend.Namespace == nil {
-				namespace := gatewayv1.Namespace(httpRoute.Namespace)
-				backend.Namespace = &namespace
-			}
-			upstream := adctypes.NewDefaultUpstream()
-			upNodes, protocol, err := t.translateBackendRef(tctx, backend.BackendRef, DefaultEndpointFilter)
-			if err != nil {
-				backendErr = err
-				continue
-			}
-			if len(upNodes) == 0 {
-				continue
-			}
-			if protocol == internaltypes.AppProtocolWS || protocol == internaltypes.AppProtocolWSS {
-				enableWebsocket = ptr.To(true)
-			}
-
-			t.AttachBackendTrafficPolicyToUpstream(backend.BackendRef, tctx.BackendTrafficPolicies, upstream)
-			upstream.Nodes = upNodes
-			// Only set scheme from appProtocol if not already set by BackendTrafficPolicy
-			if upstream.Scheme == "" {
-				upstream.Scheme = appProtocolToUpstreamScheme(protocol)
-			}
-			var (
-				kind string
-				port int32
-			)
-			if backend.Kind == nil {
-				kind = internaltypes.KindService
-			} else {
-				kind = string(*backend.Kind)
-			}
-			if backend.Port != nil {
-				port = int32(*backend.Port)
-			}
-			namespace := string(*backend.Namespace)
-			name := string(backend.Name)
-			upstreamName := adctypes.ComposeUpstreamNameForBackendRef(kind, namespace, name, port)
-			upstream.Name = upstreamName
-			upstream.ID = id.GenID(upstreamName)
-			upstreams = append(upstreams, upstream)
-		}
-
-		// Handle multiple backends with traffic-split plugin
-		if len(upstreams) == 0 {
-			// Create a default upstream if no valid backends
-			upstream := adctypes.NewDefaultUpstream()
-			service.Upstream = upstream
-		} else if len(upstreams) == 1 {
-			// Single backend - use directly as service upstream
-			service.Upstream = upstreams[0]
-			// remove the id and name of the service.upstream, adc schema does not need id and name for it
-			service.Upstream.ID = ""
-			service.Upstream.Name = ""
-		} else {
-			// Multiple backends - use traffic-split plugin
-			service.Upstream = upstreams[0]
-			// remove the id and name of the service.upstream, adc schema does not need id and name for it
-			service.Upstream.ID = ""
-			service.Upstream.Name = ""
-
-			upstreams = upstreams[1:]
-
-			if len(upstreams) > 0 {
-				service.Upstreams = upstreams
-			}
-
-			// Set weight in traffic-split for the default upstream
-			weight := apiv2.DefaultWeight
-			if rule.BackendRefs[0].Weight != nil {
-				weight = int(*rule.BackendRefs[0].Weight)
-			}
-			weightedUpstreams = append(weightedUpstreams, adctypes.TrafficSplitConfigRuleWeightedUpstream{
-				Weight: weight,
-			})
-
-			// Set other upstreams in traffic-split using upstream_id
-			for i, upstream := range upstreams {
-				weight := apiv2.DefaultWeight
-				// get weight from the backend refs starting from the second backend
-				if i+1 < len(rule.BackendRefs) && rule.BackendRefs[i+1].Weight != nil {
-					weight = int(*rule.BackendRefs[i+1].Weight)
-				}
-				weightedUpstreams = append(weightedUpstreams, adctypes.TrafficSplitConfigRuleWeightedUpstream{
-					UpstreamID: upstream.ID,
-					Weight:     weight,
-				})
-			}
-
-			if len(weightedUpstreams) > 0 {
-				if service.Plugins == nil {
-					service.Plugins = make(map[string]any)
-				}
-				service.Plugins["traffic-split"] = &adctypes.TrafficSplitConfig{
-					Rules: []adctypes.TrafficSplitConfigRule{
-						{
-							WeightedUpstreams: weightedUpstreams,
-						},
-					},
-				}
-			}
-		}
-
-		if backendErr != nil && (service.Upstream == nil || len(service.Upstream.Nodes) == 0) {
-			if service.Plugins == nil {
-				service.Plugins = make(map[string]any)
-			}
-			service.Plugins["fault-injection"] = map[string]any{
-				"abort": map[string]any{
-					"http_status": 500,
-					"body":        "No existing backendRef provided",
-				},
-			}
-		}
+		enableWebsocket, _ := t.translateBackendsToUpstreams(tctx, rule, httpRoute, service)
 
 		t.fillPluginsFromHTTPRouteFilters(service.Plugins, httpRoute.GetNamespace(), rule.Filters, rule.Matches, tctx)
 
@@ -702,6 +741,22 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 
 			routes = append(routes, route)
 		}
+
+		// Hostname-less listener ports decide whether a server_port var is needed;
+		// hostname listeners are isolated by host, not port.
+		listenerPorts := collectServerPortMatchPorts(tctx.Listeners)
+
+		// Add server_port matching only when a route explicitly targets a listener
+		// or when multiple listener ports need to be disambiguated. When it is added,
+		// match on every targeted listener port so a route attached to both a
+		// hostname-less and a hostname listener is not dropped on the hostname port.
+		if t.shouldInjectServerPortVars(tctx.HasExplicitListenerMatch, listenerPorts) {
+			matchPorts := allListenerPorts(tctx.Listeners)
+			for _, route := range routes {
+				addServerPortVars(route, matchPorts)
+			}
+		}
+
 		t.fillHTTPRoutePoliciesForHTTPRoute(tctx, routes, rule)
 		service.Routes = routes
 
@@ -740,6 +795,10 @@ func (t *Translator) translateGatewayHTTPRouteMatch(match *gatewayv1.HTTPRouteMa
 			})
 
 			route.Vars = append(route.Vars, this)
+			// APISIX Admin API requires uris to be a non-null array. Use "/*"
+			// as a catch-all so APISIX accepts the route; the vars entry above
+			// performs the actual regex filtering.
+			route.Uris = []string{"/*"}
 		default:
 			return nil, errors.New("unknown path match type " + string(*match.Path.Type))
 		}
@@ -850,4 +909,42 @@ func appProtocolToUpstreamScheme(appProtocol string) string {
 	default:
 		return ""
 	}
+}
+
+func addServerPortVars(route *adctypes.Route, ports map[int32]struct{}) {
+	if len(ports) == 0 {
+		return
+	}
+
+	// For single port, use exact match
+	if len(ports) == 1 {
+		for port := range ports {
+			portVar := []adctypes.StringOrSlice{
+				{StrVal: "server_port"},
+				{StrVal: "=="},
+				{StrVal: fmt.Sprintf("%d", port)},
+			}
+			route.Vars = append(route.Vars, portVar)
+			return
+		}
+	}
+
+	// For multiple ports, use "in" operator
+	// Sort ports for deterministic output
+	sortedPorts := make([]int, 0, len(ports))
+	for port := range ports {
+		sortedPorts = append(sortedPorts, int(port))
+	}
+	sort.Ints(sortedPorts)
+
+	portList := make([]adctypes.StringOrSlice, 0, len(ports))
+	for _, port := range sortedPorts {
+		portList = append(portList, adctypes.StringOrSlice{StrVal: fmt.Sprintf("%d", port)})
+	}
+	portVar := []adctypes.StringOrSlice{
+		{StrVal: "server_port"},
+		{StrVal: "in"},
+		{SliceVal: portList},
+	}
+	route.Vars = append(route.Vars, portVar)
 }

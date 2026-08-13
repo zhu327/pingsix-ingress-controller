@@ -25,7 +25,9 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"k8s.io/utils/ptr"
 
+	"github.com/apache/apisix-ingress-controller/test/e2e/framework"
 	"github.com/apache/apisix-ingress-controller/test/e2e/scaffold"
 )
 
@@ -36,12 +38,10 @@ var _ = Describe("Test ApisixRoute With StreamRoute", Label("apisix.apache.org",
 		By("create GatewayProxy")
 		err := s.CreateResourceFromString(s.GetGatewayProxySpec())
 		Expect(err).NotTo(HaveOccurred(), "creating GatewayProxy")
-		time.Sleep(5 * time.Second)
 
 		By("create IngressClass")
 		err = s.CreateResourceFromStringWithNamespace(s.GetIngressClassYaml(), "")
 		Expect(err).NotTo(HaveOccurred(), "creating IngressClass")
-		time.Sleep(5 * time.Second)
 	})
 
 	Context("TCP Proxy", func() {
@@ -104,6 +104,61 @@ spec:
 		})
 	})
 
+	Context("TCP Proxy with TLS upstream", func() {
+		apisixUpstream := `
+apiVersion: apisix.apache.org/v2
+kind: ApisixUpstream
+metadata:
+  name: nginx
+spec:
+  ingressClassName: %s
+  scheme: tls
+`
+		apisixRoute := `
+apiVersion: apisix.apache.org/v2
+kind: ApisixRoute
+metadata:
+  name: nginx-tcp-route
+spec:
+  ingressClassName: %s
+  stream:
+  - name: rule1
+    protocol: TCP
+    match:
+      ingressPort: 9100
+    backend:
+      serviceName: nginx
+      servicePort: 443
+`
+		BeforeEach(func() {
+			s.DeployNginx(framework.NginxOptions{
+				Namespace: s.Namespace(),
+				Replicas:  ptr.To(int32(1)),
+			})
+		})
+
+		It("stream tcp proxy to tls upstream", func() {
+			// The client speaks plain TCP to APISIX; scheme: tls makes APISIX
+			// establish the TLS session with the upstream on its behalf.
+			err := s.CreateResourceFromString(fmt.Sprintf(apisixUpstream, s.Namespace()))
+			Expect(err).NotTo(HaveOccurred(), "creating ApisixUpstream")
+
+			err = s.CreateResourceFromString(fmt.Sprintf(apisixRoute, s.Namespace()))
+			Expect(err).NotTo(HaveOccurred(), "creating ApisixRoute")
+
+			s.RequestAssert(&scaffold.RequestAssert{
+				Client: s.NewAPISIXClientWithTCPProxy(),
+				Method: "GET",
+				Path:   "/",
+				Checks: []scaffold.ResponseCheckFunc{
+					scaffold.WithExpectedStatus(200),
+					scaffold.WithExpectedHeader("X-Port", "443"),
+					scaffold.WithExpectedBodyContains("Hello, World!"),
+				},
+			})
+		})
+	})
+
 	Context("UDP Proxy", func() {
 		apisixRoute := `
 apiVersion: apisix.apache.org/v2
@@ -125,18 +180,20 @@ spec:
 			dnsSvc := s.NewCoreDNSService()
 			err := s.CreateResourceFromString(fmt.Sprintf(apisixRoute, s.Namespace(), dnsSvc.Name, dnsSvc.Spec.Ports[0].Port))
 			Expect(err).NotTo(HaveOccurred(), "creating ApisixRoute")
-			time.Sleep(20 * time.Second)
 
 			svc := s.GetDataplaneService()
 
 			// test dns query
-			output, err := s.RunDigDNSClientFromK8s(fmt.Sprintf("@%s", svc.Name), "-p", "9200", "github.com")
-			Expect(err).NotTo(HaveOccurred(), "dig github.com via apisix udp proxy")
-			Expect(output).To(ContainSubstring("ADDITIONAL SECTION"))
+			Eventually(func(g Gomega) {
+				output, err := s.RunDigDNSClientFromK8s(fmt.Sprintf("@%s", svc.Name), "-p", "9200", "github.com")
+				g.Expect(err).NotTo(HaveOccurred(), "dig github.com via apisix udp proxy")
+				g.Expect(output).To(ContainSubstring("ADDITIONAL SECTION"))
+			}).WithTimeout(scaffold.DefaultTimeout).ProbeEvery(scaffold.DefaultInterval).Should(Succeed())
 
-			time.Sleep(3 * time.Second)
-			output = s.GetDeploymentLogs(scaffold.CoreDNSDeployment)
-			Expect(output).To(ContainSubstring("github.com. udp"))
+			Eventually(func(g Gomega) {
+				output := s.GetDeploymentLogs(scaffold.CoreDNSDeployment)
+				g.Expect(output).To(ContainSubstring("github.com. udp"))
+			}).WithTimeout(scaffold.DefaultTimeout).ProbeEvery(scaffold.DefaultInterval).Should(Succeed())
 		})
 	})
 

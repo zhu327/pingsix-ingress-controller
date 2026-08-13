@@ -29,6 +29,22 @@ const (
 	ProviderTypePingSIX    ProviderType = "pingsix"
 )
 
+// ListenerPortMatchMode selects when a Gateway listener port is turned into a
+// server_port route var.
+//
+// It defaults to off because APISIX evaluates server_port against the port it
+// actually accepted the connection on, which need not be the port the Gateway
+// listener declares: a listener on 80 fronted by a Service that maps 80 to
+// node_listen 9080 would emit `server_port == 80` and match nothing. Enabling
+// it is only correct when the data plane listens on the declared ports.
+type ListenerPortMatchMode string
+
+const (
+	ListenerPortMatchModeAuto     ListenerPortMatchMode = "auto"
+	ListenerPortMatchModeExplicit ListenerPortMatchMode = "explicit"
+	ListenerPortMatchModeOff      ListenerPortMatchMode = "off"
+)
+
 const (
 	// IngressAPISIXLeader is the default election id for the controller
 	// leader election.
@@ -56,20 +72,21 @@ const (
 // Config contains all config items which are necessary for
 // apisix-ingress-controller's running.
 type Config struct {
-	LogLevel          string             `json:"log_level" yaml:"log_level"`
-	ControllerName    string             `json:"controller_name" yaml:"controller_name"`
-	LeaderElectionID  string             `json:"leader_election_id" yaml:"leader_election_id"`
-	MetricsAddr       string             `json:"metrics_addr" yaml:"metrics_addr"`
-	ServerAddr        string             `json:"server_addr" yaml:"server_addr"`
-	EnableServer      bool               `json:"enable_server" yaml:"enable_server"`
-	EnableHTTP2       bool               `json:"enable_http2" yaml:"enable_http2"`
-	ProbeAddr         string             `json:"probe_addr" yaml:"probe_addr"`
-	SecureMetrics     bool               `json:"secure_metrics" yaml:"secure_metrics"`
-	LeaderElection    *LeaderElection    `json:"leader_election" yaml:"leader_election"`
-	ExecADCTimeout    types.TimeDuration `json:"exec_adc_timeout" yaml:"exec_adc_timeout"`
-	ProviderConfig    ProviderConfig     `json:"provider" yaml:"provider"`
-	Webhook           *WebhookConfig     `json:"webhook" yaml:"webhook"`
-	DisableGatewayAPI bool               `json:"disable_gateway_api" yaml:"disable_gateway_api"`
+	LogLevel              string                `json:"log_level" yaml:"log_level"`
+	ControllerName        string                `json:"controller_name" yaml:"controller_name"`
+	LeaderElectionID      string                `json:"leader_election_id" yaml:"leader_election_id"`
+	MetricsAddr           string                `json:"metrics_addr" yaml:"metrics_addr"`
+	ServerAddr            string                `json:"server_addr" yaml:"server_addr"`
+	EnableServer          bool                  `json:"enable_server" yaml:"enable_server"`
+	EnableHTTP2           bool                  `json:"enable_http2" yaml:"enable_http2"`
+	ProbeAddr             string                `json:"probe_addr" yaml:"probe_addr"`
+	SecureMetrics         bool                  `json:"secure_metrics" yaml:"secure_metrics"`
+	LeaderElection        *LeaderElection       `json:"leader_election" yaml:"leader_election"`
+	ExecADCTimeout        types.TimeDuration    `json:"exec_adc_timeout" yaml:"exec_adc_timeout"`
+	ProviderConfig        ProviderConfig        `json:"provider" yaml:"provider"`
+	Webhook               *WebhookConfig        `json:"webhook" yaml:"webhook"`
+	DisableGatewayAPI     bool                  `json:"disable_gateway_api" yaml:"disable_gateway_api"`
+	ListenerPortMatchMode ListenerPortMatchMode `json:"listener_port_match_mode" yaml:"listener_port_match_mode"`
 }
 
 type GatewayConfig struct {

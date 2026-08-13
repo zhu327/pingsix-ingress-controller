@@ -20,6 +20,7 @@ package provider
 import (
 	"time"
 
+	"github.com/apache/apisix-ingress-controller/internal/controller/config"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -34,6 +35,7 @@ type Options struct {
 	DefaultBackendMode      string
 	DefaultResolveEndpoints bool
 	KubeClient              client.Client
+	ListenerPortMatchMode   config.ListenerPortMatchMode
 }
 
 func (o *Options) ApplyToList(lo *Options) {
@@ -54,6 +56,9 @@ func (o *Options) ApplyToList(lo *Options) {
 	}
 	if o.KubeClient != nil {
 		lo.KubeClient = o.KubeClient
+	}
+	if o.ListenerPortMatchMode != "" {
+		lo.ListenerPortMatchMode = o.ListenerPortMatchMode
 	}
 }
 

@@ -335,6 +335,25 @@ func (e *KindExecutor) Execute(ctx context.Context, config adctypes.Config, args
 	return e.runKindSync(ctx, resources, labels, adcTypes)
 }
 
+// Validate implements the ADCExecutor interface. In pingsix (kine) mode there is no separate
+// ADC validation server to dry-run against, so validation is limited to parsing the args and
+// structurally loading the resources without writing them to etcd.
+func (e *KindExecutor) Validate(ctx context.Context, config adctypes.Config, args []string) error {
+	if err := e.EnsureStarted(); err != nil {
+		return err
+	}
+
+	_, _, filePath, err := e.parseArgs(args)
+	if err != nil {
+		return fmt.Errorf("failed to parse args: %w", err)
+	}
+
+	if _, err := e.loadResourcesFromFile(filePath); err != nil {
+		return fmt.Errorf("failed to load resources from file %s: %w", filePath, err)
+	}
+	return nil
+}
+
 func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error {
 	e.mu.Lock()
 	ada := e.adapter

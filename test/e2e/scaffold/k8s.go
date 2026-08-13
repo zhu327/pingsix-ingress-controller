@@ -43,7 +43,6 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
-	"sigs.k8s.io/gateway-api/apis/v1alpha2"
 
 	apiv2 "github.com/apache/apisix-ingress-controller/api/v2"
 	"github.com/apache/apisix-ingress-controller/test/e2e/framework"
@@ -239,7 +238,7 @@ func (s *Scaffold) ApplyHTTPRoutePolicy(refNN, hrpNN types.NamespacedName, spec 
 	if len(conditions) == 0 {
 		conditions = []metav1.Condition{
 			{
-				Type:   string(v1alpha2.PolicyConditionAccepted),
+				Type:   string(gatewayv1.PolicyConditionAccepted),
 				Status: metav1.ConditionTrue,
 			},
 		}
@@ -254,18 +253,60 @@ func (s *Scaffold) WaitUntilDeploymentAvailable(name string) {
 }
 
 func (s *Scaffold) RunDigDNSClientFromK8s(args ...string) (string, error) {
+	podName := fmt.Sprintf("dig-test-%d", time.Now().UnixNano())
 	kubectlArgs := []string{
 		"run",
-		"dig",
-		"-i",
+		podName,
+		"--attach=true",
 		"--rm",
 		"--restart=Never",
 		"--image-pull-policy=IfNotPresent",
 		"--image=toolbelt/dig",
+		"--quiet",
+		"--command",
 		"--",
+		"dig",
 	}
 	kubectlArgs = append(kubectlArgs, args...)
 	return s.RunKubectlAndGetOutput(kubectlArgs...)
+}
+
+// RunCurlFromK8s runs a curl command from a temporary pod inside the cluster.
+// This is useful for making HTTP requests from within the cluster, avoiding
+// port-forward limitations where server_port variables may not work correctly.
+func (s *Scaffold) RunCurlFromK8s(args ...string) (string, error) {
+	podName := fmt.Sprintf("curl-test-%d", time.Now().UnixNano())
+	kubectlArgs := []string{
+		"run",
+		podName,
+		"--attach=true",
+		"--rm",
+		"--restart=Never",
+		"--image-pull-policy=IfNotPresent",
+		"--image=alpine/curl:8.17.0",
+		"--quiet",
+		"--command",
+		"--",
+		"curl",
+	}
+	kubectlArgs = append(kubectlArgs, args...)
+	return s.RunKubectlAndGetOutput(kubectlArgs...)
+}
+
+func (s *Scaffold) ApplyL4RoutePolicy(refNN, policyNN types.NamespacedName, spec string, conditions ...metav1.Condition) {
+	err := s.CreateResourceFromString(spec)
+	Expect(err).NotTo(HaveOccurred(), "creating L4RoutePolicy %s", policyNN)
+	if len(conditions) == 0 {
+		conditions = []metav1.Condition{
+			{
+				Type:   string(gatewayv1.PolicyConditionAccepted),
+				Status: metav1.ConditionTrue,
+			},
+		}
+	}
+	for _, condition := range conditions {
+		framework.L4RoutePolicyMustHaveCondition(s.GinkgoT, s.K8sClient, 8*time.Second, refNN, policyNN, condition)
+	}
 }
 
 func (s *Scaffold) GetGatewayProxySpec() string {
@@ -377,7 +418,6 @@ func (s *Scaffold) GetKubeClient() client.Client {
 		_ = apiv2.AddToScheme(scheme)
 		_ = corev1.AddToScheme(scheme)
 		_ = gatewayv1.Install(scheme)
-		_ = v1alpha2.Install(scheme)
 		cfg, err := clientcmd.BuildConfigFromFlags("", s.opts.Kubeconfig)
 		Expect(err).NotTo(HaveOccurred(), "building kubeconfig")
 		s.client, err = client.New(cfg, client.Options{Scheme: scheme})

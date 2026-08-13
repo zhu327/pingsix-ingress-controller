@@ -19,17 +19,98 @@ package translator
 
 import (
 	"github.com/go-logr/logr"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
+	"github.com/apache/apisix-ingress-controller/internal/controller/config"
 )
 
 type Translator struct {
-	Log logr.Logger
+	Log                   logr.Logger
+	ListenerPortMatchMode config.ListenerPortMatchMode
 }
 
-func NewTranslator(log logr.Logger) *Translator {
+// normalizeMode resolves an unset or unrecognised mode to the default. Emitting a
+// server_port predicate is only correct once an operator has confirmed the data
+// plane listens on the Gateway's declared ports, so anything unclear falls back
+// to off rather than to a mode that injects.
+func normalizeMode(mode config.ListenerPortMatchMode) config.ListenerPortMatchMode {
+	switch mode {
+	case config.ListenerPortMatchModeAuto, config.ListenerPortMatchModeExplicit, config.ListenerPortMatchModeOff:
+		return mode
+	default:
+		return config.ListenerPortMatchModeOff
+	}
+}
+
+func NewTranslator(log logr.Logger, mode config.ListenerPortMatchMode) *Translator {
 	return &Translator{
-		Log: log.WithName("translator"),
+		Log:                   log.WithName("translator"),
+		ListenerPortMatchMode: normalizeMode(mode),
+	}
+}
+
+// collectServerPortMatchPorts returns the hostname-less listener ports, which is
+// the set used to decide whether a server_port var is needed at all.
+//
+// Listeners carrying a hostname are isolated by that hostname (service.hosts),
+// which is the correct discriminator when several listeners share a single port.
+// A server_port var adds no isolation for them and actively breaks routing: it
+// pins the route to the Gateway's declared listener port, which need not equal
+// the port APISIX actually accepts the connection on (node_listen), turning
+// every request into a 404. Only hostname-less listeners rely on port-based
+// isolation, so only their ports drive the decision to inject.
+func collectServerPortMatchPorts(listeners []gatewayv1.Listener) map[int32]struct{} {
+	ports := make(map[int32]struct{})
+	for _, listener := range listeners {
+		if listener.Hostname != nil && *listener.Hostname != "" {
+			continue
+		}
+		ports[listener.Port] = struct{}{}
+	}
+	return ports
+}
+
+// allListenerPorts returns every targeted listener port. Once a server_port var
+// is emitted it is applied to all of the route's APISIX routes, so it must list
+// every port the route is attached to - including hostname listeners. Otherwise
+// a route bound to both a hostname-less and a hostname listener would carry a
+// predicate for the hostname-less port only, silently dropping traffic that
+// arrives through the hostname listener's port.
+func allListenerPorts(listeners []gatewayv1.Listener) map[int32]struct{} {
+	ports := make(map[int32]struct{})
+	for _, listener := range listeners {
+		ports[listener.Port] = struct{}{}
+	}
+	return ports
+}
+
+// shouldInjectServerPortVars decides whether to pin the route to the matched
+// listener port(s) via a server_port predicate.
+//
+// explicit reports whether the route attached to its Gateway through an explicit
+// sectionName or port. It is computed by the controller from the matched
+// RouteParentRefContext (provider.TranslateContext.HasExplicitListenerMatch),
+// where each parentRef's Gateway and matched listeners are known, so an invalid
+// explicit ref on one Gateway can never be satisfied by a same-named/ported
+// listener matched through a different parentRef's Gateway.
+func (t *Translator) shouldInjectServerPortVars(explicit bool, ports map[int32]struct{}) bool {
+	if len(ports) == 0 {
+		return false
+	}
+
+	switch t.ListenerPortMatchMode {
+	case config.ListenerPortMatchModeOff:
+		if explicit {
+			t.Log.V(1).Info("listener_port_match_mode is 'off'; ignoring explicit listener targeting")
+		}
+		return false
+	case config.ListenerPortMatchModeExplicit:
+		return explicit
+	case config.ListenerPortMatchModeAuto:
+		return explicit || len(ports) > 1
+	default:
+		return false
 	}
 }
 

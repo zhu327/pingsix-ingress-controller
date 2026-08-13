@@ -19,7 +19,6 @@ package webhook
 
 import (
 	"fmt"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -37,17 +36,14 @@ var _ = Describe("Test Consumer Webhook", Label("webhook"), func() {
 		By("creating GatewayProxy")
 		err := s.CreateResourceFromString(s.GetGatewayProxySpec())
 		Expect(err).NotTo(HaveOccurred(), "creating GatewayProxy")
-		time.Sleep(5 * time.Second)
 
 		By("creating GatewayClass")
 		err = s.CreateResourceFromString(s.GetGatewayClassYaml())
 		Expect(err).NotTo(HaveOccurred(), "creating GatewayClass")
-		time.Sleep(2 * time.Second)
 
 		By("creating Gateway")
 		err = s.CreateResourceFromString(s.GetGatewayYaml())
 		Expect(err).NotTo(HaveOccurred(), "creating Gateway")
-		time.Sleep(5 * time.Second)
 	})
 
 	It("should warn on missing secret references", func() {
@@ -68,9 +64,11 @@ spec:
       name: %s
 `
 
-		output, err := s.CreateResourceFromStringAndGetOutput(fmt.Sprintf(consumerYAML, consumerName, gatewayName, missingSecret))
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(output).To(ContainSubstring(fmt.Sprintf("Warning: Referenced Secret '%s/%s' not found", s.Namespace(), missingSecret)))
+		Eventually(func(g Gomega) {
+			output, err := s.CreateResourceFromStringAndGetOutput(fmt.Sprintf(consumerYAML, consumerName, gatewayName, missingSecret))
+			g.Expect(err).ShouldNot(HaveOccurred())
+			g.Expect(output).To(ContainSubstring(fmt.Sprintf("Warning: Referenced Secret '%s/%s' not found", s.Namespace(), missingSecret)))
+		}).WithTimeout(scaffold.DefaultTimeout).ProbeEvery(scaffold.DefaultInterval).Should(Succeed())
 
 		By("creating referenced secret")
 		secretYAML := fmt.Sprintf(`
@@ -81,13 +79,138 @@ metadata:
 stringData:
   token: %s
 `, missingSecret, s.AdminKey())
-		err = s.CreateResourceFromString(secretYAML)
+		err := s.CreateResourceFromString(secretYAML)
 		Expect(err).NotTo(HaveOccurred(), "creating consumer secret")
 
-		time.Sleep(2 * time.Second)
+		Eventually(func(g Gomega) {
+			output, err := s.CreateResourceFromStringAndGetOutput(fmt.Sprintf(consumerYAML, consumerName, gatewayName, missingSecret))
+			g.Expect(err).ShouldNot(HaveOccurred())
+			g.Expect(output).NotTo(ContainSubstring(fmt.Sprintf("Warning: Referenced Secret '%s/%s' not found", s.Namespace(), missingSecret)))
+		}).WithTimeout(scaffold.DefaultTimeout).ProbeEvery(scaffold.DefaultInterval).Should(Succeed())
+	})
 
-		output, err = s.CreateResourceFromStringAndGetOutput(fmt.Sprintf(consumerYAML, consumerName, gatewayName, missingSecret))
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(output).NotTo(ContainSubstring(fmt.Sprintf("Warning: Referenced Secret '%s/%s' not found", s.Namespace(), missingSecret)))
+	It("should reject invalid plugin config during ADC validation", func() {
+		gatewayName := s.Namespace()
+
+		firstConsumer := fmt.Sprintf(`
+apiVersion: apisix.apache.org/v1alpha1
+kind: Consumer
+metadata:
+  name: webhook-consumer-a
+spec:
+  gatewayRef:
+    name: %s
+  credentials:
+  - type: key-auth
+    name: key-auth-a
+    config:
+      key: consumer-a-key
+`, gatewayName)
+
+		By("creating the first Consumer with valid key-auth config")
+		err := s.CreateResourceFromString(firstConsumer)
+		Expect(err).NotTo(HaveOccurred(), "creating first Consumer")
+
+		invalidConsumer := fmt.Sprintf(`
+apiVersion: apisix.apache.org/v1alpha1
+kind: Consumer
+metadata:
+  name: webhook-consumer-b
+spec:
+  gatewayRef:
+    name: %s
+  plugins:
+  - name: jwt-auth
+    config:
+      key: consumer-b-key
+      algorithm: INVALID_ALGO
+`, gatewayName)
+
+		By("creating Consumer with an invalid jwt-auth algorithm in plugins")
+		err = s.CreateResourceFromString(invalidConsumer)
+		expectAdmissionDenied(s, "consumer", "webhook-consumer-b", err)
+
+		correctedConsumer := fmt.Sprintf(`
+apiVersion: apisix.apache.org/v1alpha1
+kind: Consumer
+metadata:
+  name: webhook-consumer-b
+spec:
+  gatewayRef:
+    name: %s
+  plugins:
+  - name: jwt-auth
+    config:
+      key: consumer-b-key
+      algorithm: HS256
+      secret: consumer-b-secret
+`, gatewayName)
+
+		By("creating corrected Consumer with a valid algorithm")
+		err = s.CreateResourceFromString(correctedConsumer)
+		Expect(err).NotTo(HaveOccurred(), "creating corrected Consumer")
+	})
+
+	It("should reject consumer update that fails ADC validation", func() {
+		gatewayName := s.Namespace()
+		consumerName := "webhook-consumer-update"
+
+		validConsumer := fmt.Sprintf(`
+apiVersion: apisix.apache.org/v1alpha1
+kind: Consumer
+metadata:
+  name: %s
+spec:
+  gatewayRef:
+    name: %s
+  credentials:
+  - type: key-auth
+    name: key-auth-update
+    config:
+      key: update-consumer-key
+`, consumerName, gatewayName)
+
+		By("creating valid Consumer")
+		err := s.CreateResourceFromString(validConsumer)
+		Expect(err).NotTo(HaveOccurred(), "creating initial valid Consumer")
+
+		invalidConsumer := fmt.Sprintf(`
+apiVersion: apisix.apache.org/v1alpha1
+kind: Consumer
+metadata:
+  name: %s
+spec:
+  gatewayRef:
+    name: %s
+  plugins:
+  - name: jwt-auth
+    config:
+      key: update-consumer-jwt-key
+      algorithm: INVALID_ALGO
+`, consumerName, gatewayName)
+
+		By("updating Consumer with an invalid jwt-auth algorithm in plugins")
+		err = s.CreateResourceFromString(invalidConsumer)
+		expectUpdateDenied(err)
+
+		correctedConsumer := fmt.Sprintf(`
+apiVersion: apisix.apache.org/v1alpha1
+kind: Consumer
+metadata:
+  name: %s
+spec:
+  gatewayRef:
+    name: %s
+  plugins:
+  - name: jwt-auth
+    config:
+      key: update-consumer-jwt-key
+      algorithm: HS256
+      secret: update-consumer-secret
+`, consumerName, gatewayName)
+
+		By("updating Consumer with a valid algorithm")
+		err = s.CreateResourceFromString(correctedConsumer)
+		Expect(err).NotTo(HaveOccurred(), "updating Consumer with corrected config")
 	})
 })

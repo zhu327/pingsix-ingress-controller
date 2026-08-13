@@ -24,7 +24,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	apisixv2 "github.com/apache/apisix-ingress-controller/api/v2"
@@ -35,25 +34,29 @@ import (
 var apisixRouteLog = logf.Log.WithName("apisixroute-resource")
 
 func SetupApisixRouteWebhookWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewWebhookManagedBy(mgr).
-		For(&apisixv2.ApisixRoute{}).
-		WithValidator(NewApisixRouteCustomValidator(mgr.GetClient())).
+	return ctrl.NewWebhookManagedBy(mgr, &apisixv2.ApisixRoute{}).
+		WithCustomValidator(NewApisixRouteCustomValidator(mgr.GetClient())).
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/validate-apisix-apache-org-v2-apisixroute,mutating=false,failurePolicy=fail,sideEffects=None,groups=apisix.apache.org,resources=apisixroutes,verbs=create;update,versions=v2,name=vapisixroute-v2.kb.io,admissionReviewVersions=v1,failurePolicy=Ignore
+// +kubebuilder:webhook:path=/validate-apisix-apache-org-v2-apisixroute,mutating=false,failurePolicy=Ignore,sideEffects=None,groups=apisix.apache.org,resources=apisixroutes,verbs=create;update,versions=v2,name=vapisixroute-v2.kb.io,admissionReviewVersions=v1
 
 type ApisixRouteCustomValidator struct {
-	Client  client.Client
-	checker reference.Checker
+	Client       client.Client
+	checker      reference.Checker
+	adcValidator *adcAdmissionValidator
+	initErr      error
 }
 
-var _ webhook.CustomValidator = &ApisixRouteCustomValidator{}
+var _ admission.Validator[runtime.Object] = &ApisixRouteCustomValidator{}
 
 func NewApisixRouteCustomValidator(c client.Client) *ApisixRouteCustomValidator {
+	adcValidator, err := newADCAdmissionValidator(c, apisixRouteLog)
 	return &ApisixRouteCustomValidator{
-		Client:  c,
-		checker: reference.NewChecker(c, apisixRouteLog),
+		Client:       c,
+		checker:      reference.NewChecker(c, apisixRouteLog),
+		adcValidator: adcValidator,
+		initErr:      err,
 	}
 }
 
@@ -67,7 +70,12 @@ func (v *ApisixRouteCustomValidator) ValidateCreate(ctx context.Context, obj run
 		return nil, nil
 	}
 
-	return v.collectWarnings(ctx, route), nil
+	warnings := v.collectWarnings(ctx, route)
+	if v.initErr != nil {
+		apisixRouteLog.Error(v.initErr, "ADC validator init failed, skipping ADC validation")
+		return warnings, nil
+	}
+	return warnings, v.adcValidator.Validate(ctx, route)
 }
 
 func (v *ApisixRouteCustomValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
@@ -80,7 +88,12 @@ func (v *ApisixRouteCustomValidator) ValidateUpdate(ctx context.Context, oldObj,
 		return nil, nil
 	}
 
-	return v.collectWarnings(ctx, route), nil
+	warnings := v.collectWarnings(ctx, route)
+	if v.initErr != nil {
+		apisixRouteLog.Error(v.initErr, "ADC validator init failed, skipping ADC validation")
+		return warnings, nil
+	}
+	return warnings, v.adcValidator.Validate(ctx, route)
 }
 
 func (*ApisixRouteCustomValidator) ValidateDelete(context.Context, runtime.Object) (admission.Warnings, error) {
