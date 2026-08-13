@@ -294,9 +294,9 @@ func convertPassiveCheckType(checkType string) PassiveCheckType {
 	switch checkType {
 	case "tcp":
 		return PassiveCheckTypeTCP
-	case "http":
+	case string(ActiveCheckTypeHTTP):
 		return PassiveCheckTypeHTTP
-	case "https":
+	case string(ActiveCheckTypeHTTPS):
 		return PassiveCheckTypeHTTPS
 	default:
 		return PassiveCheckTypeHTTP

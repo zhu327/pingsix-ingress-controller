@@ -167,7 +167,9 @@ func assertEtcdKeyExists(ctx context.Context, endpoint, key string) error {
 	if err != nil {
 		return err
 	}
-	defer cli.Close()
+	defer func() {
+		_ = cli.Close()
+	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

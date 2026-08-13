@@ -494,7 +494,11 @@ func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, endpoint string, 
 	if err != nil {
 		return err
 	}
-	defer cli.Close()
+	defer func() {
+		if err := cli.Close(); err != nil {
+			e.log.Error(err, "failed to close etcd client")
+		}
+	}()
 
 	key := syncBarrierKeyPath()
 	ticker := time.NewTicker(50 * time.Millisecond)

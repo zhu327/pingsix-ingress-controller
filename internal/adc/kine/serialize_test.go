@@ -2,9 +2,10 @@ package kine
 
 import (
 	"encoding/json"
-	"github.com/apache/apisix-ingress-controller/api/adc"
 	"strings"
 	"testing"
+
+	"github.com/apache/apisix-ingress-controller/api/adc"
 )
 
 // TestSerializeUpstreamWithPassiveChecks verifies that a kine Upstream with
@@ -65,8 +66,8 @@ func TestSerializeUpstreamWithPassiveChecks(t *testing.T) {
 
 	// checks.passive.type
 	var pType string
-	if err := json.Unmarshal(passive["type"], &pType); err != nil || pType != "http" {
-		t.Errorf("checks.passive.type = %q, want %q", pType, "http")
+	if err := json.Unmarshal(passive["type"], &pType); err != nil || pType != string(PassiveCheckTypeHTTP) {
+		t.Errorf("checks.passive.type = %q, want %q", pType, PassiveCheckTypeHTTP)
 	}
 
 	// checks.passive.healthy.http_statuses

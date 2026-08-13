@@ -20,8 +20,9 @@ package provider
 import (
 	"time"
 
-	"github.com/apache/apisix-ingress-controller/internal/controller/config"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/apache/apisix-ingress-controller/internal/controller/config"
 )
 
 type Option interface {
