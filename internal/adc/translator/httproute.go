@@ -38,6 +38,7 @@ import (
 	"github.com/apache/apisix-ingress-controller/internal/provider"
 	sslutils "github.com/apache/apisix-ingress-controller/internal/ssl"
 	internaltypes "github.com/apache/apisix-ingress-controller/internal/types"
+	"github.com/apache/apisix-ingress-controller/internal/utils"
 )
 
 func (t *Translator) fillPluginsFromHTTPRouteFilters(
@@ -46,8 +47,13 @@ func (t *Translator) fillPluginsFromHTTPRouteFilters(
 	filters []gatewayv1.HTTPRouteFilter,
 	matches []gatewayv1.HTTPRouteMatch,
 	tctx *provider.TranslateContext,
-) {
+) error {
 	for _, filter := range filters {
+		if filter.Type != gatewayv1.HTTPRouteFilterExtensionRef {
+			if err := utils.FilterSecretRefError(string(filter.Type), filter); err != nil {
+				return err
+			}
+		}
 		switch filter.Type {
 		case gatewayv1.HTTPRouteFilterRequestHeaderModifier:
 			t.fillPluginFromHTTPRequestHeaderFilter(plugins, filter.RequestHeaderModifier)
@@ -60,37 +66,54 @@ func (t *Translator) fillPluginsFromHTTPRouteFilters(
 		case gatewayv1.HTTPRouteFilterResponseHeaderModifier:
 			t.fillPluginFromHTTPResponseHeaderFilter(plugins, filter.ResponseHeaderModifier)
 		case gatewayv1.HTTPRouteFilterExtensionRef:
-			t.fillPluginFromExtensionRef(plugins, namespace, filter.ExtensionRef, tctx)
+			if err := t.fillPluginFromExtensionRef(plugins, namespace, filter.ExtensionRef, tctx); err != nil {
+				return err
+			}
 		case gatewayv1.HTTPRouteFilterCORS:
 			t.fillPluginFromHTTPCORSFilter(plugins, filter.CORS)
 		}
 	}
+	return nil
 }
 
-func (t *Translator) fillPluginFromExtensionRef(plugins adctypes.Plugins, namespace string, extensionRef *gatewayv1.LocalObjectReference, tctx *provider.TranslateContext) {
+func (t *Translator) fillPluginFromExtensionRef(plugins adctypes.Plugins, namespace string, extensionRef *gatewayv1.LocalObjectReference, tctx *provider.TranslateContext) error {
 	if extensionRef == nil {
-		return
+		return nil
 	}
-	if extensionRef.Kind == internaltypes.KindPluginConfig {
-		pluginconfig := tctx.PluginConfigs[types.NamespacedName{
-			Namespace: namespace,
-			Name:      string(extensionRef.Name),
-		}]
-		if pluginconfig == nil {
-			return
+	if err := internaltypes.ValidatePluginConfigExtensionRef(extensionRef); err != nil {
+		return err
+	}
+	pluginconfig := tctx.PluginConfigs[types.NamespacedName{
+		Namespace: namespace,
+		Name:      string(extensionRef.Name),
+	}]
+	if pluginconfig == nil {
+		return internaltypes.NewPluginConfigNotFoundError(namespace, string(extensionRef.Name))
+	}
+	names := make([]string, 0, len(pluginconfig.Spec.Plugins))
+	for _, plugin := range pluginconfig.Spec.Plugins {
+		config, err := renderPluginConfig(plugin, namespace, tctx.Secrets)
+		if err != nil {
+			return err
 		}
-		for _, plugin := range pluginconfig.Spec.Plugins {
-			pluginName := plugin.Name
-			pluginconfig := make(map[string]any)
-			if len(plugin.Config.Raw) > 0 {
-				if err := json.Unmarshal(plugin.Config.Raw, &pluginconfig); err != nil {
-					t.Log.Error(err, "plugin config unmarshal failed", "plugin", plugin.Name)
-					continue
-				}
-			}
-			plugins[pluginName] = pluginconfig
-		}
-		t.Log.V(1).Info("fill plugin from extension ref", "plugins", plugins)
+		plugins[plugin.Name] = config
+		names = append(names, plugin.Name)
+	}
+	// The rendered configuration may hold Secret data, so log the plugin names only.
+	t.Log.V(1).Info("fill plugin from extension ref", "pluginConfig", string(extensionRef.Name), "plugins", names)
+	return nil
+}
+
+// setExtensionRefErrorResponse leaves only the abort, so plugins from earlier
+// filters cannot change the 500.
+func setExtensionRefErrorResponse(service *adctypes.Service) {
+	service.Plugins = adctypes.Plugins{
+		"fault-injection": map[string]any{
+			"abort": map[string]any{
+				"http_status": 500,
+				"body":        "route filter could not be applied",
+			},
+		},
 	}
 }
 
@@ -700,13 +723,20 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 		service := adctypes.NewDefaultService()
 		service.Labels = labels
 
-		service.Name = adctypes.ComposeServiceNameWithRule(httpRoute.Namespace, httpRoute.Name, fmt.Sprintf("%d", ruleIndex))
+		service.Name = adctypes.ComposeServiceNameWithRule(internaltypes.KindHTTPRoute, httpRoute.Namespace, httpRoute.Name, fmt.Sprintf("%d", ruleIndex))
 		service.ID = id.GenID(service.Name)
 		service.Hosts = hosts
 
 		enableWebsocket, _ := t.translateBackendsToUpstreams(tctx, rule, httpRoute, service)
 
-		t.fillPluginsFromHTTPRouteFilters(service.Plugins, httpRoute.GetNamespace(), rule.Filters, rule.Matches, tctx)
+		if err := t.fillPluginsFromHTTPRouteFilters(service.Plugins, httpRoute.GetNamespace(), rule.Filters, rule.Matches, tctx); err != nil {
+			t.Log.Error(err, "failed to fill plugins from HTTPRoute filters",
+				"namespace", httpRoute.GetNamespace(),
+				"name", httpRoute.GetName(),
+				"ruleIndex", ruleIndex,
+			)
+			setExtensionRefErrorResponse(service)
+		}
 
 		matches := rule.Matches
 		if len(matches) == 0 {
@@ -729,7 +759,7 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 				return nil, err
 			}
 
-			name := adctypes.ComposeRouteName(httpRoute.Namespace, httpRoute.Name, fmt.Sprintf("%d-%d", ruleIndex, j))
+			name := adctypes.ComposeRouteName(internaltypes.KindHTTPRoute, httpRoute.Namespace, httpRoute.Name, fmt.Sprintf("%d-%d", ruleIndex, j))
 			route.Name = name
 			route.ID = id.GenID(name)
 			route.Labels = labels
@@ -741,6 +771,14 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 
 			routes = append(routes, route)
 		}
+
+		// A route answers only the schemes its listeners accept: one attached only to
+		// HTTPS listeners must not answer plaintext requests for the same host and
+		// path, and one attached only to HTTP listeners must not answer TLS ones.
+		// Nothing else enforces that: hostname matching cannot tell the two apart, and
+		// server_port only can when the Gateway's declared ports equal the ports
+		// APISIX listens on.
+		t.pinRoutesToListenerScheme(tctx.Listeners, routes)
 
 		// Hostname-less listener ports decide whether a server_port var is needed;
 		// hostname listeners are isolated by host, not port.

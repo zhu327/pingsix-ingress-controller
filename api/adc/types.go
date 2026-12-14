@@ -19,9 +19,11 @@ package adc
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +38,12 @@ const (
 	TypeSSL            = "ssl"
 	TypeGlobalRule     = "global_rule"
 	TypePluginMetadata = "plugin_metadata"
+	// TypeStreamRoute, TypeUpstream and TypeConsumerCredential only ever name a nested
+	// entity in an ADC event: a stream route or named upstream inside a service, a
+	// credential inside a consumer.
+	TypeStreamRoute        = "stream_route"
+	TypeUpstream           = "upstream"
+	TypeConsumerCredential = "consumer_credential"
 )
 
 type Object interface {
@@ -86,11 +94,9 @@ func (g *GlobalRule) DeepCopy() GlobalRule {
 	return GlobalRule(copied)
 }
 
-// +k8s:deepcopy-gen=true
-type GlobalRuleItem struct {
-	Metadata `json:",inline" yaml:",inline"`
-
-	Plugins Plugins `json:"plugins" yaml:"plugins"`
+// MarshalLog implements logr.Marshaler. See Plugins.MarshalLog.
+func (g GlobalRule) MarshalLog() any {
+	return pluginNames(g)
 }
 
 type PluginMetadata Plugins
@@ -99,6 +105,11 @@ func (p *PluginMetadata) DeepCopy() PluginMetadata {
 	original := Plugins(*p)
 	copied := original.DeepCopy()
 	return PluginMetadata(copied)
+}
+
+// MarshalLog implements logr.Marshaler. See Plugins.MarshalLog.
+func (p PluginMetadata) MarshalLog() any {
+	return pluginNames(p)
 }
 
 // +k8s:deepcopy-gen=true
@@ -157,9 +168,9 @@ type Route struct {
 }
 
 type Timeout struct {
-	Connect int `json:"connect"`
-	Read    int `json:"read"`
-	Send    int `json:"send"`
+	Connect float64 `json:"connect"`
+	Read    float64 `json:"read"`
+	Send    float64 `json:"send"`
 }
 
 // +k8s:deepcopy-gen=true
@@ -170,7 +181,18 @@ type StreamRoute struct {
 	RemoteAddr string  `json:"remote_addr,omitempty"`
 	ServerAddr string  `json:"server_addr,omitempty"`
 	ServerPort int32   `json:"server_port,omitempty"`
-	SNI        string  `json:"sni,omitempty"`
+	// SNI and SNIs are the singular and plural forms of the same match; APISIX
+	// rejects a stream route carrying both, so only one is ever set.
+	SNI  string   `json:"sni,omitempty"`
+	SNIs []string `json:"snis,omitempty"`
+	// TLSPassthrough forwards the TLS stream to the upstream untouched instead
+	// of terminating it on the gateway.
+	//
+	// A listen carrying tls_passthrough alone passes every connection through
+	// and never reads this; a listen carrying tls alone always terminates. It
+	// decides only on a listen configured with both, where the matched stream
+	// route picks between the terminating and the prereading server.
+	TLSPassthrough *bool `json:"tls_passthrough,omitempty"`
 }
 
 // +k8s:deepcopy-gen=true
@@ -404,6 +426,23 @@ func (p Plugins) DeepCopy() Plugins {
 	return out
 }
 
+// MarshalLog implements logr.Marshaler so logging a plugin map emits only the
+// plugin names. Plugin config is arbitrary user JSON and routinely carries
+// credentials (kafka SASL passwords, logger tokens, OIDC client secrets).
+// It affects logging only, not the JSON sent to the data plane.
+func (p Plugins) MarshalLog() any {
+	return pluginNames(p)
+}
+
+func pluginNames(p map[string]any) []string {
+	names := make([]string, 0, len(p))
+	for name := range p {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 // UpstreamNode is the node in upstream
 type UpstreamNode struct {
 	Host     string `json:"host" yaml:"host"`
@@ -506,85 +545,44 @@ func ComposeSSLName(kind, namespace, name string) string {
 	return buf.String()
 }
 
-// ComposeRouteName uses namespace, name and rule name to compose
+// composeName prefixes the lowercased kind so that resources of different kinds that
+// share a namespace and name compose distinct names, and so distinct IDs.
+func composeName(kind string, parts ...string) string {
+	return strings.Join(append([]string{strings.ToLower(kind)}, parts...), "_")
+}
+
+// ComposeRouteName uses kind, namespace, name and rule name to compose
 // the route name.
-func ComposeRouteName(namespace, name string, rule string) string {
-	// FIXME Use sync.Pool to reuse this buffer if the upstream
-	// name composing code path is hot.
-	p := make([]byte, 0, len(namespace)+len(name)+len(rule)+2)
-	buf := bytes.NewBuffer(p)
-
-	buf.WriteString(namespace)
-	buf.WriteByte('_')
-	buf.WriteString(name)
-	buf.WriteByte('_')
-	buf.WriteString(rule)
-
-	return buf.String()
+func ComposeRouteName(kind, namespace, name, rule string) string {
+	return composeName(kind, namespace, name, rule)
 }
 
-// ComposeStreamRouteName uses namespace, name and rule name to compose
+// ComposeStreamRouteName uses kind, namespace, name and rule name to compose
 // the stream_route name.
-func ComposeStreamRouteName(namespace, name string, rule string, typ string) string {
-	if typ == "" {
-		typ = "TCP"
-	}
-	// FIXME Use sync.Pool to reuse this buffer if the upstream
-	// name composing code path is hot.
-	p := make([]byte, 0, len(namespace)+len(name)+len(rule)+len(typ)+3)
-	buf := bytes.NewBuffer(p)
-
-	buf.WriteString(namespace)
-	buf.WriteByte('_')
-	buf.WriteString(name)
-	buf.WriteByte('_')
-	buf.WriteString(rule)
-	buf.WriteByte('_')
-	buf.WriteString(typ)
-
-	return buf.String()
+func ComposeStreamRouteName(kind, namespace, name, rule, typ string) string {
+	return composeName(kind, namespace, name, rule, cmp.Or(typ, "TCP"))
 }
 
-func ComposeServiceNameWithRule(namespace, name string, rule string) string {
-	// FIXME Use sync.Pool to reuse this buffer if the upstream
-	// name composing code path is hot.
-	var p []byte
-	plen := len(namespace) + len(name) + 2
-
-	p = make([]byte, 0, plen)
-	buf := bytes.NewBuffer(p)
-	buf.WriteString(namespace)
-	buf.WriteByte('_')
-	buf.WriteString(name)
-	buf.WriteByte('_')
-	buf.WriteString(rule)
-
-	return buf.String()
+// ComposeGatewayListenerSSLName composes the name a Gateway listener's certificateRef at
+// refIndex is identified by; its SSL id is generated from it.
+func ComposeGatewayListenerSSLName(kind, namespace, name, listener string, refIndex int) string {
+	return fmt.Sprintf("%s_%s_%d", ComposeSSLName(kind, namespace, name), listener, refIndex)
 }
 
-func ComposeGRPCServiceNameWithRule(namespace, name string, rule string) string {
-	return ComposeServicesNameWithScheme(namespace, name, rule, "grpc")
+func ComposeServiceNameWithRule(kind, namespace, name, rule string) string {
+	return composeName(kind, namespace, name, rule)
 }
 
-func ComposeServicesNameWithScheme(namespace, name string, rule string, scheme string) string {
-	var p []byte
-	plen := len(namespace) + len(name) + len(rule) + len(scheme) + 3
-
-	p = make([]byte, 0, plen)
-	buf := bytes.NewBuffer(p)
-	buf.WriteString(namespace)
-	buf.WriteByte('_')
-	buf.WriteString(name)
-	buf.WriteByte('_')
-	buf.WriteString(rule)
-	buf.WriteByte('_')
-	buf.WriteString(scheme)
-
-	return buf.String()
+func ComposeGRPCServiceNameWithRule(kind, namespace, name, rule string) string {
+	return ComposeServicesNameWithScheme(kind, namespace, name, rule, "grpc")
 }
 
-func ComposeServiceNameWithStream(namespace, name string, rule, typ string) string {
-	return ComposeServicesNameWithScheme(namespace, name, rule, typ)
+func ComposeServicesNameWithScheme(kind, namespace, name, rule, scheme string) string {
+	return composeName(kind, namespace, name, rule, scheme)
+}
+
+func ComposeServiceNameWithStream(kind, namespace, name, rule, typ string) string {
+	return ComposeServicesNameWithScheme(kind, namespace, name, rule, typ)
 }
 
 func ComposeConsumerName(namespace, name string) string {
@@ -726,10 +724,21 @@ type SyncResult struct {
 // This is only used in apisix-standalone mode where endpoint-level status is reported
 // instead of resource-level status.
 type EndpointStatus struct {
-	Server  string `json:"server"`
-	Success bool   `json:"success"`
-	Reason  string `json:"reason,omitempty"`
+	Server       string       `json:"server"`
+	Success      bool         `json:"success"`
+	Confirmation Confirmation `json:"confirmation,omitempty"`
+	Reason       string       `json:"reason,omitempty"`
 }
+
+type Confirmation string
+
+const (
+	// ConfirmationApplied means configuration has been accepted and applied.
+	ConfirmationApplied Confirmation = "applied"
+
+	// ConfirmationAccepted means the configuration has been accepted but not yet applied.
+	ConfirmationAccepted Confirmation = "accepted"
+)
 
 type SyncStatus struct {
 	Event    StatusEvent     `json:"event"`
@@ -811,6 +820,11 @@ type Config struct {
 	TlsVerify   bool
 	BackendType string
 
+	// CaCert is a PEM-encoded CA certificate (or bundle) used to verify the
+	// control plane, in place of the system trust store. Only meaningful when
+	// TlsVerify is true.
+	CaCert string
+
 	// BypassCache makes the ADC server drop the in-memory baseline it holds for this
 	// cacheKey and re-derive it from the data plane before computing the diff. It is a
 	// per-request flag set on the sync path, not part of the translated configuration.
@@ -824,10 +838,12 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Name        string   `json:"name"`
 		ServerAddrs []string `json:"serverAddrs"`
 		TlsVerify   bool     `json:"tlsVerify"`
+		HasCaCert   bool     `json:"hasCaCert"`
 	}{
 		Name:        c.Name,
 		ServerAddrs: c.ServerAddrs,
 		TlsVerify:   c.TlsVerify,
+		HasCaCert:   c.CaCert != "",
 	})
 }
 

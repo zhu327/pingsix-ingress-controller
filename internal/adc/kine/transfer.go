@@ -239,15 +239,17 @@ func convertPassHost(passHost string) UpstreamPassHost {
 	}
 }
 
-// convertTimeout converts ADC Timeout to Kine Timeout
+// convertTimeout converts ADC Timeout to Kine Timeout. ADC timeouts are
+// float64 since they may carry fractional seconds; the kine/PingSIX form is
+// whole seconds, so the fraction is truncated on conversion.
 func convertTimeout(adcTimeout *adc.Timeout) *Timeout {
 	if adcTimeout == nil {
 		return nil
 	}
 	return &Timeout{
-		Connect: adcTimeout.Connect,
-		Send:    adcTimeout.Send,
-		Read:    adcTimeout.Read,
+		Connect: int(adcTimeout.Connect),
+		Send:    int(adcTimeout.Send),
+		Read:    int(adcTimeout.Read),
 	}
 }
 

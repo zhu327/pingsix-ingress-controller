@@ -51,6 +51,50 @@ func TestKindExecutor_LazyStartAndHealthy(t *testing.T) {
 	require.False(t, e.Healthy(), "closed executor must not be healthy")
 }
 
+// TestClientPingSIXWiring guards the merge-critical wiring: in pingsix mode
+// Client must select the KindExecutor (not the HTTP ADC executor), Sync must
+// reach it, and the lifecycle delegations must track readiness. A regression
+// here compiles fine but silently turns pingsix mode into HTTP syncs.
+func TestClientPingSIXWiring(t *testing.T) {
+	t.Setenv(envEtcdAdapterAddr, "127.0.0.1:0")
+
+	cli, err := New(logr.Discard(), backendPingSIX, time.Second)
+	require.NoError(t, err)
+	_, isKind := cli.executor.(*KindExecutor)
+	require.True(t, isKind, "pingsix mode must select KindExecutor")
+	require.False(t, cli.Healthy(), "unstarted executor must not be healthy")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	require.NoError(t, cli.EnsureStarted())
+	require.False(t, cli.Healthy(), "running but unsynced must not be healthy")
+
+	// Sync reaches the kind executor, but readiness is the caller's to mark:
+	// Sync alone must not flip Healthy.
+	require.NoError(t, cli.Sync(ctx, SyncInput{Name: "test", Resources: &adctypes.Resources{}}))
+	require.False(t, cli.Healthy(), "Sync alone must not mark synced")
+
+	require.NoError(t, cli.PublishSyncMarker(ctx))
+	cli.MarkSynced()
+	require.True(t, cli.Healthy())
+
+	require.NoError(t, cli.Close(ctx))
+	require.False(t, cli.Healthy(), "closed executor must not be healthy")
+
+	// Non-pingsix modes keep the HTTP executor and lifecycle no-ops.
+	httpCli, err := New(logr.Discard(), "apisix", time.Second)
+	require.NoError(t, err)
+	_, isHTTP := httpCli.executor.(*HTTPADCExecutor)
+	require.True(t, isHTTP, "apisix mode must select HTTPADCExecutor")
+	require.True(t, httpCli.Healthy())
+	require.NoError(t, httpCli.EnsureStarted())
+	require.NoError(t, httpCli.PublishSyncMarker(ctx))
+	httpCli.MarkSynced()
+	require.NoError(t, httpCli.Close(ctx))
+	require.True(t, httpCli.Healthy())
+}
+
 func TestKindExecutor_PublishSyncMarkerBarrier(t *testing.T) {
 	t.Setenv(envEtcdAdapterAddr, "127.0.0.1:0")
 

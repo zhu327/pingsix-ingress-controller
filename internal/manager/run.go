@@ -150,7 +150,8 @@ func Run(ctx context.Context, logger logr.Logger) error {
 			InitSyncDelay:         config.ControllerConfig.ProviderConfig.InitSyncDelay.Duration,
 			ListenerPortMatchMode: config.ControllerConfig.ListenerPortMatchMode,
 		},
-		provider.WithKubeClient(mgr.GetClient()),
+		provider.WithK8sClient(mgr.GetClient()),
+		provider.WithEventRecorder(mgr.GetEventRecorderFor("apisix-provider")), //nolint:staticcheck
 	}
 	provider, err := provider.New(providerType, logger, updater.Writer(), readier, providerOptions...)
 	if err != nil {

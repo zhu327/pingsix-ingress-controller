@@ -29,9 +29,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  ADC_VERSION: dev
-
 jobs:
   e2e-test:
     strategy:
@@ -55,11 +52,6 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26"
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v3
-        with:
-          node-version: "*"
 
       - name: Install kind
         run: |
@@ -91,17 +83,6 @@ jobs:
         run: |
           make install
 
-      - name: Extract adc binary
-        if: ${{ env.ADC_VERSION == 'dev' }}
-        run: |
-          docker create --name adc-temp ghcr.io/api7/adc:dev
-          # main.cjs lives in the image's WORKDIR, not at the container root,
-          # and docker cp resolves a relative SRC_PATH against the root.
-          docker cp "adc-temp:$(docker inspect -f '{{.Config.WorkingDir}}' adc-temp)/main.cjs" adc.js
-          docker rm adc-temp
-          node $(pwd)/adc.js -v
-          echo "ADC_BIN=node $(pwd)/adc.js" >> $GITHUB_ENV
-
       - name: Start OpenLDAP server
         run: make e2e-ldap
 
@@ -132,11 +113,6 @@ jobs:
         with:
           go-version: "1.26"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v3
-        with:
-          node-version: "*"
-
       - name: Install kind
         run: |
           go install sigs.k8s.io/kind@v0.27.0
@@ -162,17 +138,6 @@ jobs:
       - name: Loading Docker Image to Kind Cluster
         run: |
           make kind-load-images
-
-      - name: Extract adc binary
-        if: ${{ env.ADC_VERSION == 'dev' }}
-        run: |
-          docker create --name adc-temp ghcr.io/api7/adc:dev
-          # main.cjs lives in the image's WORKDIR, not at the container root,
-          # and docker cp resolves a relative SRC_PATH against the root.
-          docker cp "adc-temp:$(docker inspect -f '{{.Config.WorkingDir}}' adc-temp)/main.cjs" adc.js
-          docker rm adc-temp
-          node $(pwd)/adc.js -v
-          echo "ADC_BIN=node $(pwd)/adc.js" >> $GITHUB_ENV
 
       - name: Install CRDs
         run: make install-crds

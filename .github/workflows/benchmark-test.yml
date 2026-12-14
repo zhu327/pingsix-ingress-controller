@@ -40,7 +40,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ADC_VERSION: dev
   BENCHMARK_ROUTES: ${{ github.event.inputs.routes }}
   BENCHMARK_CONSUMERS: ${{ github.event.inputs.consumers }}
 
@@ -93,17 +92,6 @@ jobs:
       - name: Install Gateway API And CRDs
         run: |
           make install
-
-      - name: Extract adc binary
-        if: ${{ env.ADC_VERSION == 'dev' }}
-        run: |
-          docker create --name adc-temp ghcr.io/api7/adc:dev
-          # main.cjs lives in the image's WORKDIR, not at the container root,
-          # and docker cp resolves a relative SRC_PATH against the root.
-          docker cp "adc-temp:$(docker inspect -f '{{.Config.WorkingDir}}' adc-temp)/main.cjs" adc.js
-          docker rm adc-temp
-          node $(pwd)/adc.js -v
-          echo "ADC_BIN=node $(pwd)/adc.js" >> $GITHUB_ENV
 
       - name: Run Benchmark Test
         shell: bash

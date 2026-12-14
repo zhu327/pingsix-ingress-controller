@@ -29,7 +29,8 @@ KIND_NAME ?= apisix-ingress-cluster
 CLOUD_PROVIDER_KIND_VERSION ?= v0.6.0
 CLOUD_PROVIDER_KIND_PID ?= /tmp/cloud-provider-kind.pid
 
-ADC_VERSION ?= 0.27.1
+ADC_VERSION ?= 0.33.1
+export ADC_IMAGE ?= ghcr.io/api7/adc:$(ADC_VERSION)
 
 DIR := $(shell pwd)
 
@@ -71,25 +72,27 @@ CONFORMANCE_CHANNEL ?= experimental
 # report's Reproduce section.
 CONFORMANCE_MODE ?= default
 # The data plane a release report is produced against. apisix:dev is a floating
-# tag, so a report meant to be reproducible has to name a released one.
-CONFORMANCE_DATAPLANE_VERSION ?= 3.17.0-debian
+# tag, so a report meant to be reproducible has to name a released one. 3.19.0
+# is the first release carrying apache/apisix#13912 (stream_proxy
+# tls_passthrough), which the TLSRoute Passthrough tests need.
+CONFORMANCE_DATAPLANE_VERSION ?= 3.19.0-debian
 # What the run deploys and what the report declares, following the checked-out
 # state: a release tag pulls the published images for that release, anything
-# else uses the dev images. Upstream rejects a floating name as the version, so
-# a dev run declares the commit instead.
+# else uses the dev images. ADC is always the pinned ADC_VERSION. Upstream
+# rejects a floating name as the version, so a dev run declares the commit
+# instead.
 CONFORMANCE_IMAGE_TAG ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev)
 override CONFORMANCE_IMAGE_TAG := $(or $(strip $(CONFORMANCE_IMAGE_TAG)),dev)
 ifeq ($(CONFORMANCE_IMAGE_TAG),dev)
 CONFORMANCE_VERSION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 CONFORMANCE_INGRESS_IMAGE ?= apache/apisix-ingress-controller:dev
-CONFORMANCE_ADC_IMAGE ?= ghcr.io/api7/adc:dev
 CONFORMANCE_DATAPLANE_IMAGE ?= apache/apisix:dev
 else
 CONFORMANCE_VERSION ?= $(CONFORMANCE_IMAGE_TAG)
 CONFORMANCE_INGRESS_IMAGE ?= apache/apisix-ingress-controller:$(CONFORMANCE_IMAGE_TAG)
-CONFORMANCE_ADC_IMAGE ?= ghcr.io/api7/adc:$(ADC_VERSION)
 CONFORMANCE_DATAPLANE_IMAGE ?= apache/apisix:$(CONFORMANCE_DATAPLANE_VERSION)
 endif
+CONFORMANCE_ADC_IMAGE ?= $(ADC_IMAGE)
 CONFORMANCE_TEST_REPORT_OUTPUT ?= $(DIR)/$(CONFORMANCE_CHANNEL)-$(CONFORMANCE_VERSION)-$(CONFORMANCE_MODE)-report.yaml
 
 TEST_EXCLUDES ?= /e2e /conformance /benchmark
@@ -211,7 +214,7 @@ conformance-images: ## Print the images the conformance run deploys.
 	@echo $(CONFORMANCE_DATAPLANE_IMAGE)
 
 .PHONY: benchmark-test
-benchmark-test:
+benchmark-test: adc
 	go test -v ./test/benchmark -test.timeout=$(TEST_TIMEOUT) -v -ginkgo.v
 
 .PHONY: lint
@@ -246,22 +249,34 @@ kind-down:
 		&& kind delete cluster --name $(KIND_NAME) \
 		|| echo "kind cluster does not exist"
 
+# kind imports images with `ctr import --all-platforms`. With Docker's containerd
+# image store, `docker save` exports every platform of a pulled multi-platform image
+# although only one was pulled, so the import fails; save only the node platform.
+define kind-load-image
+	@if docker info -f '{{.DriverStatus}}' | grep -q io.containerd.snapshotter; then \
+		archive=$$(mktemp) && trap 'rm -f "$$archive"' EXIT && \
+		docker save --platform "$$(docker version -f '{{.Server.Os}}/{{.Server.Arch}}')" -o "$$archive" $(1) && \
+		kind load image-archive "$$archive" --name $(KIND_NAME); \
+	else \
+		kind load docker-image $(1) --name $(KIND_NAME); \
+	fi
+endef
+
 .PHONY: kind-load-images
 kind-load-images: pull-infra-images kind-load-ingress-image kind-load-adc-image
-	@kind load docker-image kennethreitz/httpbin:latest --name $(KIND_NAME)
-	@kind load docker-image jmalloc/echo-server:latest --name $(KIND_NAME)
-	@kind load docker-image openresty/openresty:1.27.1.2-4-bullseye-fat --name $(KIND_NAME)
-	@kind load docker-image alpine/curl:8.17.0 --name $(KIND_NAME)
+	$(call kind-load-image,kennethreitz/httpbin:latest)
+	$(call kind-load-image,jmalloc/echo-server:latest)
+	$(call kind-load-image,openresty/openresty:1.27.1.2-4-bullseye-fat)
+	$(call kind-load-image,alpine/curl:8.17.0)
 
 .PHONY: kind-load-ingress-image
 kind-load-ingress-image:
-	@kind load docker-image $(IMG) --name $(KIND_NAME)
+	$(call kind-load-image,$(IMG))
 
 .PHONY: kind-load-adc-image
 kind-load-adc-image:
-	@docker pull ghcr.io/api7/adc:$(ADC_VERSION)
-	@docker tag ghcr.io/api7/adc:$(ADC_VERSION) ghcr.io/api7/adc:dev
-	@kind load docker-image ghcr.io/api7/adc:dev --name $(KIND_NAME)
+	@docker pull $(ADC_IMAGE)
+	$(call kind-load-image,$(ADC_IMAGE))
 
 .PHONY: pull-infra-images
 pull-infra-images:
@@ -398,7 +413,10 @@ KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
-ADC_BIN ?= $(LOCALBIN)/adc
+ifneq ($(ADC_VERSION),dev)
+ADC_BIN ?= $(LOCALBIN)/adc-$(ADC_VERSION)
+endif
+export ADC_BIN
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.4.2
@@ -433,12 +451,14 @@ $(GOLANGCI_LINT): $(LOCALBIN)
 
 .PHONY: adc
 adc: $(ADC_BIN) ## Download adc locally if necessary.
-$(ADC_BIN):
 ifeq ($(ADC_VERSION),dev)
 	@echo "ADC_VERSION=dev, skip download"
 else
+$(ADC_BIN): | $(LOCALBIN)
+	tmp=$$(mktemp -d) && \
 	curl -sSfL https://github.com/api7/adc/releases/download/v${ADC_VERSION}/adc_${ADC_VERSION}_${GOOS}_${GOARCH}.tar.gz \
-		| tar -xz -C $(LOCALBIN)
+		| tar -xz -C $$tmp && \
+	mv $$tmp/adc $@ && rm -rf $$tmp
 endif
 
 gofmt: ## Apply go fmt
@@ -493,6 +513,10 @@ generate-crd-docs: manifests ## Generate CRD reference documentation in a single
 		--output-path=$(CRD_DOCS_OUTPUT) \
 		--max-depth=100
 	@echo "CRD reference documentation generated at $(CRD_DOCS_OUTPUT)"
+
+.PHONY: check-crd-doc-links
+check-crd-doc-links: ## Check links to headings in the generated CRD reference
+	@python3 scripts/check-crd-doc-links.py $(CRD_DOCS_OUTPUT)
 
 .PHONY: generate-crd-docs-grouped
 generate-crd-docs-grouped: manifests ## Generate CRD reference documentation grouped by API group

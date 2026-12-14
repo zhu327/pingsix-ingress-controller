@@ -15,22 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package id
+package controller
 
 import (
-	"fmt"
-	"hash/crc32"
+	"testing"
 
-	"github.com/apache/apisix-ingress-controller/pkg/utils"
+	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 )
 
-// GenID generates an ID according to the raw material.
-func GenID(raw string) string {
-	if raw == "" {
-		return ""
+func TestServiceLoadBalancerAddresses(t *testing.T) {
+	svc := &corev1.Service{
+		Status: corev1.ServiceStatus{
+			LoadBalancer: corev1.LoadBalancerStatus{
+				Ingress: []corev1.LoadBalancerIngress{
+					{IP: "10.0.0.1", Hostname: "a.example.com"},
+					{Hostname: "b.example.com"},
+					{},
+				},
+			},
+		},
 	}
-	p := utils.String2Byte(raw)
-
-	res := crc32.ChecksumIEEE(p)
-	return fmt.Sprintf("%x", res)
+	assert.Equal(t, []string{"10.0.0.1", "a.example.com", "b.example.com"}, serviceLoadBalancerAddresses(svc))
+	assert.Nil(t, serviceLoadBalancerAddresses(&corev1.Service{}))
 }

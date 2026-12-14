@@ -20,6 +20,7 @@ package provider
 import (
 	"time"
 
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/apache/apisix-ingress-controller/internal/controller/config"
@@ -35,8 +36,13 @@ type Options struct {
 	InitSyncDelay           time.Duration
 	DefaultBackendMode      string
 	DefaultResolveEndpoints bool
-	KubeClient              client.Client
 	ListenerPortMatchMode   config.ListenerPortMatchMode
+	EventRecorder           record.EventRecorder
+	// K8sClient reads live Kubernetes objects, e.g. to fetch a resource's real UID
+	// before recording an Event against it, or to patch the Pod's etcd-serving
+	// label in pingsix mode. Named to stay unambiguous next to any
+	// provider-specific client, such as apisixProvider's own ADC client.
+	K8sClient client.Client
 }
 
 func (o *Options) ApplyToList(lo *Options) {
@@ -55,11 +61,14 @@ func (o *Options) ApplyToList(lo *Options) {
 	if o.DefaultResolveEndpoints {
 		lo.DefaultResolveEndpoints = o.DefaultResolveEndpoints
 	}
-	if o.KubeClient != nil {
-		lo.KubeClient = o.KubeClient
-	}
 	if o.ListenerPortMatchMode != "" {
 		lo.ListenerPortMatchMode = o.ListenerPortMatchMode
+	}
+	if o.EventRecorder != nil {
+		lo.EventRecorder = o.EventRecorder
+	}
+	if o.K8sClient != nil {
+		lo.K8sClient = o.K8sClient
 	}
 }
 
@@ -90,14 +99,28 @@ func WithDefaultResolveEndpoints() Option {
 	return defaultResolveEndpointsOption(true)
 }
 
-type kubeClientOption struct {
+type k8sClientOption struct {
 	client client.Client
 }
 
-func (k kubeClientOption) ApplyToList(o *Options) {
-	o.KubeClient = k.client
+func (k k8sClientOption) ApplyToList(o *Options) {
+	o.K8sClient = k.client
 }
 
-func WithKubeClient(c client.Client) Option {
-	return kubeClientOption{client: c}
+// WithK8sClient sets the client used to read live Kubernetes objects.
+func WithK8sClient(c client.Client) Option {
+	return k8sClientOption{client: c}
+}
+
+type eventRecorderOption struct {
+	recorder record.EventRecorder
+}
+
+func (e eventRecorderOption) ApplyToList(o *Options) {
+	o.EventRecorder = e.recorder
+}
+
+// WithEventRecorder sets the recorder used to publish Kubernetes Events.
+func WithEventRecorder(r record.EventRecorder) Option {
+	return eventRecorderOption{recorder: r}
 }

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -95,6 +96,14 @@ func dialEndpoint(listenAddr string) (string, error) {
 	}
 	return net.JoinHostPort(host, port), nil
 }
+
+// Compile-time proof KindExecutor keeps satisfying the executor interfaces
+// Client dispatches on; caught here rather than at first pingsix sync.
+var (
+	_ ADCExecutor         = (*KindExecutor)(nil)
+	_ ClosableExecutor    = (*KindExecutor)(nil)
+	_ LeaderAwareExecutor = (*KindExecutor)(nil)
+)
 
 // KindExecutor implements ADCExecutor interface using Kine to sync resources.
 // The etcd adapter is started lazily via EnsureStarted (leader-only) so
@@ -317,39 +326,31 @@ func (e *KindExecutor) ExecuteDirect(ctx context.Context, resources *adctypes.Re
 	return e.runKindSync(ctx, resources, labels, adcTypes)
 }
 
-func (e *KindExecutor) Execute(ctx context.Context, config adctypes.Config, args []string) error {
-	if err := e.EnsureStarted(); err != nil {
-		return err
+// Execute implements the ADCExecutor interface for the pingsix (kine) backend:
+// resources are already in memory, so syncing transfers them directly to the
+// embedded etcd adapter instead of making an ADC HTTP round trip. The status
+// follows the HTTP executor's convention (200 on success, 0 when the call
+// never got a response) so Client.Sync's error metric stays meaningful.
+func (e *KindExecutor) Execute(ctx context.Context, _ adctypes.Config, resources *adctypes.Resources, labels map[string]string, adcTypes []string) (int, error) {
+	if err := e.ExecuteDirect(ctx, resources, labels, adcTypes); err != nil {
+		return 0, err
 	}
-
-	labels, adcTypes, filePath, err := e.parseArgs(args)
-	if err != nil {
-		return fmt.Errorf("failed to parse args: %w", err)
-	}
-
-	resources, err := e.loadResourcesFromFile(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to load resources from file %s: %w", filePath, err)
-	}
-
-	return e.runKindSync(ctx, resources, labels, adcTypes)
+	return http.StatusOK, nil
 }
 
-// Validate implements the ADCExecutor interface. In pingsix (kine) mode there is no separate
-// ADC validation server to dry-run against, so validation is limited to parsing the args and
-// structurally loading the resources without writing them to etcd.
-func (e *KindExecutor) Validate(ctx context.Context, config adctypes.Config, args []string) error {
+// Validate implements the ADCExecutor interface. In pingsix (kine) mode there
+// is no separate ADC validation server to dry-run against, so validation
+// transfers the resources to their kine form without writing them to etcd:
+// anything the transfer rejects would fail the real sync too.
+func (e *KindExecutor) Validate(ctx context.Context, _ adctypes.Config, resources *adctypes.Resources, _ map[string]string, _ []string) error {
 	if err := e.EnsureStarted(); err != nil {
 		return err
 	}
-
-	_, _, filePath, err := e.parseArgs(args)
-	if err != nil {
-		return fmt.Errorf("failed to parse args: %w", err)
+	if resources == nil {
+		return nil
 	}
-
-	if _, err := e.loadResourcesFromFile(filePath); err != nil {
-		return fmt.Errorf("failed to load resources from file %s: %w", filePath, err)
+	if _, err := kine.TransferResources(resources); err != nil {
+		return fmt.Errorf("failed to transfer resources for validation: %w", err)
 	}
 	return nil
 }
@@ -597,54 +598,4 @@ func (e *KindExecutor) convertToAdapterEvent(event kine.Event) (*adapter.Event, 
 	}
 
 	return adapterEvent, nil
-}
-
-func (e *KindExecutor) parseArgs(args []string) (map[string]string, []string, string, error) {
-	labels := make(map[string]string)
-	var types []string
-	var filePath string
-
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "-f":
-			if i+1 < len(args) {
-				filePath = args[i+1]
-				i++
-			}
-		case "--label-selector":
-			if i+1 < len(args) {
-				labelPair := args[i+1]
-				parts := strings.SplitN(labelPair, "=", 2)
-				if len(parts) == 2 {
-					labels[parts[0]] = parts[1]
-				}
-				i++
-			}
-		case "--include-resource-type":
-			if i+1 < len(args) {
-				types = append(types, args[i+1])
-				i++
-			}
-		}
-	}
-
-	if filePath == "" {
-		return nil, nil, "", errors.New("file path not found in args")
-	}
-
-	return labels, types, filePath, nil
-}
-
-func (e *KindExecutor) loadResourcesFromFile(filePath string) (*adctypes.Resources, error) {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read file: %w", err)
-	}
-
-	var resources adctypes.Resources
-	if err := json.Unmarshal(data, &resources); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal resources: %w", err)
-	}
-
-	return &resources, nil
 }

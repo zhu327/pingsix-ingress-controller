@@ -170,7 +170,6 @@ spec:
 				Expect(bodyStr).Should(ContainSubstring("apisix_ingress_adc_sync_duration_seconds"))
 				Expect(bodyStr).Should(ContainSubstring("apisix_ingress_adc_sync_total"))
 				Expect(bodyStr).Should(ContainSubstring("apisix_ingress_status_update_queue_length"))
-				Expect(bodyStr).Should(ContainSubstring("apisix_ingress_file_io_duration_seconds"))
 			}
 			It("Basic", func() {
 				test(apisixRouteSpec)
@@ -813,26 +812,22 @@ spec:
 				&apisixRoute, fmt.Sprintf(apisixRouteSpec, s.Namespace(), s.Namespace()))
 
 			By("verify ApisixRoute with secretRef works")
-			Eventually(func() *http.Response {
-				return s.NewAPISIXClient().GET("/ip").
-					WithHeader("Host", "httpbin.org").
-					Expect().
-					Raw()
-			}).WithTimeout(20 * time.Second).ProbeEvery(time.Second).Should(And(
-				HaveHTTPStatus(http.StatusOK),
-				HaveHTTPHeaderWithValue("X-Foo", "v1"),
-				HaveHTTPHeaderWithValue("X-Foo2", "v2"),
-			))
-
-			// Verify the response body contains the secret values
-			resp := s.NewAPISIXClient().GET("/ip").
-				WithHeader("Host", "httpbin.org").
-				Expect().
-				Status(http.StatusOK)
-
-			resp.Body().Contains("This is the replaced preface") // From secret
-			resp.Body().Contains("This is the epilogue")         // From config
-			resp.Body().Contains("my custom body")               // From secret
+			s.RequestAssert(&scaffold.RequestAssert{
+				Method:  "GET",
+				Path:    "/ip",
+				Host:    "httpbin.org",
+				Timeout: 20 * time.Second,
+				Checks: []scaffold.ResponseCheckFunc{
+					scaffold.WithExpectedStatus(http.StatusOK),
+					scaffold.WithExpectedHeader("X-Foo", "v1"),
+					scaffold.WithExpectedHeader("X-Foo2", "v2"),
+					scaffold.WithExpectedBodyContains(
+						"This is the replaced preface", // From secret
+						"This is the epilogue",         // From config
+						"my custom body",               // From secret
+					),
+				},
+			})
 		})
 
 		It("Test ApisixRoute with secretRef - nested keys", func() {
@@ -886,23 +881,17 @@ spec:
 				&apisixRoute, fmt.Sprintf(apisixRouteSpec, s.Namespace(), s.Namespace()))
 
 			By("verify ApisixRoute with secretRef (nested keys) works")
-			Eventually(func() *http.Response {
-				return s.NewAPISIXClient().GET("/ip").
-					WithHeader("Host", "httpbin.org").
-					Expect().
-					Raw()
-			}).WithTimeout(20 * time.Second).ProbeEvery(time.Second).Should(And(
-				HaveHTTPStatus(http.StatusOK),
-				HaveHTTPHeaderWithValue("X-Foo", "v2"), // From secret, overriding config value "v1"
-			))
-
-			// Verify the response body contains the secret values
-			resp := s.NewAPISIXClient().GET("/ip").
-				WithHeader("Host", "httpbin.org").
-				Expect().
-				Status(http.StatusOK)
-
-			resp.Body().Contains("my custom body") // From secret
+			s.RequestAssert(&scaffold.RequestAssert{
+				Method:  "GET",
+				Path:    "/ip",
+				Host:    "httpbin.org",
+				Timeout: 20 * time.Second,
+				Checks: []scaffold.ResponseCheckFunc{
+					scaffold.WithExpectedStatus(http.StatusOK),
+					scaffold.WithExpectedHeader("X-Foo", "v2"),          // From secret, overriding config value "v1"
+					scaffold.WithExpectedBodyContains("my custom body"), // From secret
+				},
+			})
 		})
 	})
 
@@ -2145,25 +2134,34 @@ spec:
 			err := s.CreateResourceFromString(fmt.Sprintf(apisixRouteSpec, s.Namespace()))
 			Expect(err).NotTo(HaveOccurred(), "creating ApisixRoute")
 
-			By("check ApisixRoute status")
+			// The data plane is entirely unreachable, ADC can't even attempt a per-resource
+			// push, so there's nothing to attribute this to but the GatewayProxy: see
+			// classifySyncResult.
+			By("check GatewayProxy status")
 			s.RetryAssertion(func() string {
-				output, _ := s.GetOutputFromString("ar", "default", "-o", "yaml", "-n", s.Namespace())
+				output, _ := s.GetOutputFromString("gatewayproxy", "apisix-proxy-config", "-o", "yaml", "-n", s.Namespace())
 				return output
 			}).WithTimeout(30 * time.Second).
 				Should(
 					And(
+						ContainSubstring("type: DataPlaneAvailable"),
 						ContainSubstring(`status: "False"`),
-						ContainSubstring(`reason: SyncFailed`),
+						ContainSubstring("reason: DataPlaneInstanceUnavailable"),
 					),
 				)
 
 			s.Deployer.ScaleDataplane(1)
 
 			s.RetryAssertion(func() string {
-				output, _ := s.GetOutputFromString("ar", "default", "-o", "yaml", "-n", s.Namespace())
+				output, _ := s.GetOutputFromString("gatewayproxy", "apisix-proxy-config", "-o", "yaml", "-n", s.Namespace())
 				return output
 			}).WithTimeout(60 * time.Second).
-				Should(ContainSubstring(`status: "True"`))
+				Should(
+					And(
+						ContainSubstring("type: DataPlaneAvailable"),
+						ContainSubstring(`status: "True"`),
+					),
+				)
 
 			By("check route in APISIX")
 			s.RequestAssert(&scaffold.RequestAssert{
@@ -2358,9 +2356,11 @@ spec:
 				&apiv2.ApisixRoute{}, fmt.Sprintf(apisixRouteSpec, s.Namespace()))
 
 			By("check upstreams")
-			upstreams, err := s.DefaultDataplaneResource().Upstream().List(context.Background())
-			Expect(err).ShouldNot(HaveOccurred())
-			Expect(upstreams).Should(HaveLen(4))
+			Eventually(func(g Gomega) {
+				upstreams, err := s.DefaultDataplaneResource().Upstream().List(context.Background())
+				g.Expect(err).ShouldNot(HaveOccurred())
+				g.Expect(upstreams).Should(HaveLen(4))
+			}).WithTimeout(scaffold.DefaultTimeout).ProbeEvery(scaffold.DefaultInterval).Should(Succeed())
 
 			By("verify ApisixRoute works")
 			s.RequestAssert(&scaffold.RequestAssert{
@@ -2373,6 +2373,77 @@ spec:
 				Path:   "/ip",
 				Check:  scaffold.WithExpectedStatus(http.StatusOK),
 			})
+		})
+	})
+
+	Context("Test ApisixRoute and HTTPRoute with the same name", func() {
+		const httpRouteSpec = `
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: same-name
+spec:
+  parentRefs:
+  - name: %s
+  hostnames:
+  - httproute.example.com
+  rules:
+  - matches:
+    - path:
+        type: Exact
+        value: %s
+    backendRefs:
+    - name: httpbin-service-e2e-test
+      port: 80
+`
+		const apisixRouteSpec = `
+apiVersion: apisix.apache.org/v2
+kind: ApisixRoute
+metadata:
+  name: same-name
+spec:
+  ingressClassName: %s
+  http:
+  - name: rule0
+    match:
+      hosts:
+      - apisixroute.example.com
+      paths:
+      - /get
+    backends:
+    - serviceName: httpbin-service-e2e-test
+      servicePort: 80
+`
+
+		It("keeps both routes when they share a namespace and name", func() {
+			By("create GatewayClass and Gateway on the same GatewayProxy")
+			Expect(s.CreateResourceFromString(s.GetGatewayClassYaml())).To(Succeed(), "creating GatewayClass")
+			Expect(s.CreateResourceFromString(s.GetGatewayYaml())).To(Succeed(), "creating Gateway")
+
+			expectOK := func(host, path string) {
+				s.RequestAssert(&scaffold.RequestAssert{
+					Method: "GET",
+					Path:   path,
+					Host:   host,
+					Check:  scaffold.WithExpectedStatus(http.StatusOK),
+				})
+			}
+			nn := types.NamespacedName{Namespace: s.Namespace(), Name: "same-name"}
+
+			By("create HTTPRoute")
+			s.ApplyHTTPRoute(nn, fmt.Sprintf(httpRouteSpec, s.Namespace(), "/get"))
+			expectOK("httproute.example.com", "/get")
+
+			By("create ApisixRoute with the same name")
+			var ar apiv2.ApisixRoute
+			applier.MustApplyAPIv2(nn, &ar, fmt.Sprintf(apisixRouteSpec, s.Namespace()))
+			expectOK("apisixroute.example.com", "/get")
+			expectOK("httproute.example.com", "/get")
+
+			By("update HTTPRoute")
+			s.ApplyHTTPRoute(nn, fmt.Sprintf(httpRouteSpec, s.Namespace(), "/headers"))
+			expectOK("httproute.example.com", "/headers")
+			expectOK("apisixroute.example.com", "/get")
 		})
 	})
 })

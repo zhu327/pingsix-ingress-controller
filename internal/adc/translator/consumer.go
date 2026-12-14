@@ -19,12 +19,14 @@ package translator
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"k8s.io/apimachinery/pkg/types"
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
 	"github.com/apache/apisix-ingress-controller/api/v1alpha1"
 	"github.com/apache/apisix-ingress-controller/internal/controller/label"
+	"github.com/apache/apisix-ingress-controller/internal/id"
 	"github.com/apache/apisix-ingress-controller/internal/provider"
 )
 
@@ -42,6 +44,7 @@ func (t *Translator) TranslateConsumerV1alpha1(tctx *provider.TranslateContext, 
 	for _, credentialSpec := range consumerV.Spec.Credentials {
 		credential := adctypes.Credential{}
 		credential.Name = credentialSpec.Name
+		credential.ID = id.GenID(fmt.Sprintf("%s/credentials/%s", username, credentialSpec.Name))
 		credential.Type = credentialSpec.Type
 		if credentialSpec.SecretRef != nil {
 			ns := consumerV.Namespace
@@ -77,17 +80,14 @@ func (t *Translator) TranslateConsumerV1alpha1(tctx *provider.TranslateContext, 
 	consumer.Labels = label.GenLabelWithObjectLabels(consumerV)
 	plugins := adctypes.Plugins{}
 	for _, plugin := range consumerV.Spec.Plugins {
-		pluginName := plugin.Name
-		pluginConfig := make(map[string]any)
-		if len(plugin.Config.Raw) > 0 {
-			if err := json.Unmarshal(plugin.Config.Raw, &pluginConfig); err != nil {
-				t.Log.Error(err, "failed to unmarshal plugin config",
-					"consumer", consumerV.Namespace+"/"+consumerV.Name,
-					"plugin", plugin.Name)
-				continue
-			}
+		pluginConfig, err := renderPluginConfig(plugin, consumerV.Namespace, tctx.Secrets)
+		if err != nil {
+			t.Log.Error(err, "failed to render plugin config",
+				"consumer", consumerV.Namespace+"/"+consumerV.Name,
+				"plugin", plugin.Name)
+			continue
 		}
-		plugins[pluginName] = pluginConfig
+		plugins[plugin.Name] = pluginConfig
 	}
 	consumer.Plugins = plugins
 	result.Consumers = append(result.Consumers, consumer)

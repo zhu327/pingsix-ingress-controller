@@ -38,8 +38,8 @@ const (
 )
 
 func (d *apisixProvider) setEtcdServingLabel(ctx context.Context, serving bool) error {
-	if d.kubeClient == nil {
-		return fmt.Errorf("kube client is nil")
+	if d.K8sClient == nil {
+		return fmt.Errorf("k8s client is nil")
 	}
 	name := os.Getenv("POD_NAME")
 	namespace := os.Getenv("POD_NAMESPACE")
@@ -49,7 +49,7 @@ func (d *apisixProvider) setEtcdServingLabel(ctx context.Context, serving bool) 
 
 	pod := &corev1.Pod{}
 	nn := types.NamespacedName{Name: name, Namespace: namespace}
-	if err := d.kubeClient.Get(ctx, nn, pod); err != nil {
+	if err := d.K8sClient.Get(ctx, nn, pod); err != nil {
 		return fmt.Errorf("get pod %s: %w", nn, err)
 	}
 
@@ -71,7 +71,7 @@ func (d *apisixProvider) setEtcdServingLabel(ctx context.Context, serving bool) 
 	} else {
 		delete(pod.Labels, EtcdServingLabelKey)
 	}
-	if err := d.kubeClient.Patch(ctx, pod, client.MergeFrom(base)); err != nil {
+	if err := d.K8sClient.Patch(ctx, pod, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("patch pod %s: %w", nn, err)
 	}
 	d.log.Info("updated etcd-serving label", "serving", serving, "pod", nn)

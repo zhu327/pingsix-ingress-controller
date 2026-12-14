@@ -131,10 +131,13 @@ type ApisixRouteStream struct {
 // UpstreamTimeout defines timeout settings for connecting, sending, and reading from the upstream.
 type UpstreamTimeout struct {
 	// Connect timeout for establishing a connection to the upstream.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="timeout must not be negative"
 	Connect metav1.Duration `json:"connect,omitempty" yaml:"connect,omitempty"`
 	// Send timeout for sending data to the upstream.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="timeout must not be negative"
 	Send metav1.Duration `json:"send,omitempty" yaml:"send,omitempty"`
 	// Read timeout for reading data from the upstream.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="timeout must not be negative"
 	Read metav1.Duration `json:"read,omitempty" yaml:"read,omitempty"`
 }
 
@@ -192,9 +195,9 @@ type ApisixRouteHTTPBackend struct {
 	// This can be either the port name or port number.
 	ServicePort intstr.IntOrString `json:"servicePort" yaml:"servicePort"`
 	// ResolveGranularity determines how the backend service is resolved.
-	// Valid values are `endpoints` and `service`. When set to `endpoints`,
+	// Valid values are `endpoint` and `service`. When set to `endpoint`,
 	// individual pod IPs will be used; otherwise, the Service's ClusterIP or ExternalIP is used.
-	// The default is `endpoints`.
+	// The default is `endpoint`.
 	ResolveGranularity string `json:"resolveGranularity,omitempty" yaml:"resolveGranularity,omitempty"`
 	// Weight specifies the relative traffic weight for this backend.
 	// +kubebuilder:validation:Optional

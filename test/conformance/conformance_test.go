@@ -30,28 +30,9 @@ var skippedTestsForSSL = []string{
 	tests.HTTPRouteRedirectPortAndScheme.ShortName,
 }
 
-// APISIX terminates TLS on its stream proxy and matches stream routes by SNI,
-// which implements TLSRoute in Terminate mode (declared via the
-// TLSRouteModeTerminate feature) but never forwards the encrypted stream
-// untouched. Every test below pins its listener to mode: Passthrough.
-var skippedTestsForTLSPassthrough = []string{
-	tests.TLSRouteSimpleSameNamespace.ShortName,
-	tests.TLSRouteHostnameIntersection.ShortName,
-	tests.TLSRouteInvalidBackendRefNonexistent.ShortName,
-	tests.TLSRouteInvalidBackendRefUnknownKind.ShortName,
-}
-
-// Known gaps tracked for follow-up. These are genuine feature gaps rather than
-// architectural limits, so they are expected to shrink over time.
-var skippedTestsForKnownGaps = []string{
-	// An unresolvable or unknown-kind backendRef must respond 500. The
-	// translator already injects fault-injection for these, but they still trip
-	// against the APISIX admin API: UnknownKind fails consistently (passes in
-	// standalone), while the cross-namespace and nonexistent cases are flaky
-	// across runs. Kept skipped until the empty-upstream sync is sorted out.
-	tests.HTTPRouteInvalidBackendRefUnknownKind.ShortName,
-	tests.HTTPRouteInvalidCrossNamespaceBackendRef.ShortName,
-	tests.HTTPRouteInvalidNonExistentBackendRef.ShortName,
+// These tests require listener or data plane isolation that the shared
+// conformance deployment does not provide.
+var skippedTestsForSharedDataplane = []string{
 	// Terminate mode itself is covered by TLSRouteListenerTerminateSupportedKinds
 	// and by the e2e TLSRoute suite. This provisional test additionally requires a
 	// standalone Gateway with no GatewayProxy attached to reach Accepted=True, and
@@ -62,6 +43,18 @@ var skippedTestsForKnownGaps = []string{
 	// A single HTTPRoute attached to several Gateways is not served from each
 	// parent independently.
 	tests.HTTPRouteMultipleGateways.ShortName,
+
+	// The same limitation for TLSRoute, and not something the translator can
+	// fix. The test stands four Gateways up on port 443 with different listener
+	// hostnames; every Gateway resolves to the one data plane address and the one
+	// physical stream listen, so their SNI namespaces are shared. The Gateway
+	// whose listener carries no hostname keeps its route's "*.com" verbatim -
+	// correctly, and its own subtest depends on it - which then also answers
+	// "non.matching.com" on the address of the Gateway that should have rejected
+	// it. Which Gateway a connection was addressed to is not on the wire, so
+	// there is nothing left to discriminate on. Every other assertion in this
+	// test passes, including the hostname intersections themselves.
+	tests.TLSRouteHostnameIntersection.ShortName,
 }
 
 func TestGatewayAPIConformance(t *testing.T) {
@@ -70,8 +63,7 @@ func TestGatewayAPIConformance(t *testing.T) {
 	opts.CleanupBaseResources = true
 	opts.GatewayClassName = gatewayClassName
 	opts.SkipTests = append(opts.SkipTests, skippedTestsForSSL...)
-	opts.SkipTests = append(opts.SkipTests, skippedTestsForTLSPassthrough...)
-	opts.SkipTests = append(opts.SkipTests, skippedTestsForKnownGaps...)
+	opts.SkipTests = append(opts.SkipTests, skippedTestsForSharedDataplane...)
 	// Implementation is left to the flags DefaultOptions already applied.
 	// Assigning it here would override them and pin the report to a stale version.
 

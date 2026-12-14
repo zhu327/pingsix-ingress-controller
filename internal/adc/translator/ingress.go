@@ -31,6 +31,7 @@ import (
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
 	apiv2 "github.com/apache/apisix-ingress-controller/api/v2"
+	"github.com/apache/apisix-ingress-controller/internal/adc/translator/annotations"
 	"github.com/apache/apisix-ingress-controller/internal/controller/label"
 	"github.com/apache/apisix-ingress-controller/internal/id"
 	"github.com/apache/apisix-ingress-controller/internal/provider"
@@ -83,7 +84,15 @@ func (t *Translator) TranslateIngress(
 
 	labels := label.GenLabel(obj)
 
-	config := t.TranslateIngressAnnotations(obj.Annotations)
+	// An annotation with a secret reference voids all annotations, and every
+	// route answers 500 instead of running without them.
+	var config *IngressConfig
+	refErr := annotations.ValidateValues(obj.Annotations)
+	if refErr != nil {
+		t.Log.Error(refErr, "ignoring Ingress annotations", "namespace", obj.Namespace, "name", obj.Name)
+	} else {
+		config = t.TranslateIngressAnnotations(obj.Annotations)
+	}
 
 	t.Log.V(1).Info("translating Ingress Annotations", "config", config)
 
@@ -111,6 +120,9 @@ func (t *Translator) TranslateIngress(
 				return nil, err
 			}
 			if svc != nil {
+				if refErr != nil {
+					setExtensionRefErrorResponse(svc)
+				}
 				result.Services = append(result.Services, svc)
 			}
 		}
@@ -160,7 +172,7 @@ func (t *Translator) buildServiceFromIngressPath(
 
 	service := adctypes.NewDefaultService()
 	service.Labels = labels
-	service.Name = adctypes.ComposeServiceNameWithRule(obj.Namespace, obj.Name, index)
+	service.Name = adctypes.ComposeServiceNameWithRule(internaltypes.KindIngress, obj.Namespace, obj.Name, index)
 	service.ID = id.GenID(service.Name)
 	service.Hosts = hosts
 
@@ -207,9 +219,9 @@ func (t *Translator) resolveIngressUpstream(
 		}
 		if upConfig.TimeoutConnect > 0 || upConfig.TimeoutRead > 0 || upConfig.TimeoutSend > 0 {
 			upstream.Timeout = &adctypes.Timeout{
-				Connect: cmp.Or(upConfig.TimeoutConnect, 60),
-				Read:    cmp.Or(upConfig.TimeoutRead, 60),
-				Send:    cmp.Or(upConfig.TimeoutSend, 60),
+				Connect: float64(cmp.Or(upConfig.TimeoutConnect, 60)),
+				Read:    float64(cmp.Or(upConfig.TimeoutRead, 60)),
+				Send:    float64(cmp.Or(upConfig.TimeoutSend, 60)),
 			}
 		}
 	}
@@ -271,7 +283,7 @@ func (t *Translator) buildRouteFromIngressPath(
 	labels map[string]string,
 ) (*adctypes.Route, error) {
 	route := adctypes.NewDefaultRoute()
-	route.Name = adctypes.ComposeRouteName(obj.Namespace, obj.Name, index)
+	route.Name = adctypes.ComposeRouteName(internaltypes.KindIngress, obj.Namespace, obj.Name, index)
 	route.ID = id.GenID(route.Name)
 	route.Labels = labels
 
