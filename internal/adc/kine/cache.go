@@ -636,7 +636,41 @@ func (h *HealthCheck) DeepCopy() *HealthCheck {
 		return nil
 	}
 	return &HealthCheck{
-		Active: h.Active.DeepCopy(),
+		Active:  h.Active.DeepCopy(),
+		Passive: h.Passive.DeepCopy(),
+	}
+}
+
+func (p *PassiveCheck) DeepCopy() *PassiveCheck {
+	if p == nil {
+		return nil
+	}
+	return &PassiveCheck{
+		Type:      p.Type,
+		Healthy:   p.Healthy.DeepCopy(),
+		Unhealthy: p.Unhealthy.DeepCopy(),
+	}
+}
+
+func (h *PassiveHealthy) DeepCopy() *PassiveHealthy {
+	if h == nil {
+		return nil
+	}
+	return &PassiveHealthy{
+		HTTPStatuses: copyUint32Slice(h.HTTPStatuses),
+		Successes:    h.Successes,
+	}
+}
+
+func (u *PassiveUnhealthy) DeepCopy() *PassiveUnhealthy {
+	if u == nil {
+		return nil
+	}
+	return &PassiveUnhealthy{
+		HTTPStatuses: copyUint32Slice(u.HTTPStatuses),
+		TCPFailures:  u.TCPFailures,
+		Timeouts:     u.Timeouts,
+		HTTPFailures: u.HTTPFailures,
 	}
 }
 

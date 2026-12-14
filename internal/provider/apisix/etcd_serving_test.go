@@ -19,12 +19,15 @@ package apisix
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,6 +38,8 @@ import (
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
 	"github.com/apache/apisix-ingress-controller/internal/adc/cache"
 	adcclient "github.com/apache/apisix-ingress-controller/internal/adc/client"
+	"github.com/apache/apisix-ingress-controller/internal/controller/label"
+	"github.com/apache/apisix-ingress-controller/internal/controller/status"
 	"github.com/apache/apisix-ingress-controller/internal/provider"
 	"github.com/apache/apisix-ingress-controller/internal/provider/common"
 	internaltypes "github.com/apache/apisix-ingress-controller/internal/types"
@@ -183,4 +188,144 @@ func TestSyncEmptyRoundMarksPingSIXSynced(t *testing.T) {
 	got := &corev1.Pod{}
 	require.NoError(t, kube.Get(context.Background(), client.ObjectKeyFromObject(pod), got))
 	require.Equal(t, EtcdServingLabelValue, got.Labels[EtcdServingLabelKey])
+}
+
+type noopStatusUpdater struct{}
+
+func (noopStatusUpdater) Update(status.Update) {}
+
+func reserveLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+// TestPingSIXProviderSyncUpdateAndDelete guards the full pingsix sync lifecycle
+// through apisixProvider.pushConfig: creating resources writes them to etcd,
+// re-syncing without changes does not emit an extra barrier write, and deleting
+// the resource removes its keys from etcd (regression test for managed-by label
+// scoping breaking kine.Differ.Diff).
+func TestPingSIXProviderSyncUpdateAndDelete(t *testing.T) {
+	addr := reserveLocalAddr(t)
+	t.Setenv("ETCD_ADAPTER_ADDR", addr)
+	t.Setenv("APISIX_KEY_PREFIX", "/apisix")
+
+	cli, err := adcclient.New(logr.Discard(), adcclient.BackendPingSIX, time.Second)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	defer func() { _ = cli.Close(ctx) }()
+
+	d := &apisixProvider{
+		client:           cli,
+		store:            cache.NewStore(logr.Discard()),
+		configManager:    common.NewConfigManager[internaltypes.NamespacedNameKind, adctypes.Config](),
+		syncLocks:        newKeyedMutex(),
+		standaloneSyncer: adcclient.NewStandaloneSyncer(cli, logr.Discard()),
+		updater:          noopStatusUpdater{},
+		Options:          provider.Options{DefaultBackendMode: adcclient.BackendPingSIX},
+		syncCh:           make(chan struct{}, 1),
+		log:              logr.Discard(),
+	}
+
+	proxy := internaltypes.NamespacedNameKind{Kind: internaltypes.KindGatewayProxy, Namespace: "default", Name: "gp"}
+	gateway := internaltypes.NamespacedNameKind{Kind: internaltypes.KindGateway, Namespace: "default", Name: "gw"}
+	route := internaltypes.NamespacedNameKind{Kind: internaltypes.KindHTTPRoute, Namespace: "default", Name: "r1"}
+	cfg := adctypes.Config{Name: proxy.String()}
+	configs := map[internaltypes.NamespacedNameKind]adctypes.Config{proxy: cfg}
+
+	routeLabels := map[string]string{
+		label.LabelKind:      route.Kind,
+		label.LabelNamespace: route.Namespace,
+		label.LabelName:      route.Name,
+		label.LabelManagedBy: label.LabelManagedByValue,
+	}
+	gwLabels := map[string]string{
+		label.LabelKind:      gateway.Kind,
+		label.LabelNamespace: gateway.Namespace,
+		label.LabelName:      gateway.Name,
+		label.LabelManagedBy: label.LabelManagedByValue,
+	}
+
+	// Keep Gateway referencing the GatewayProxy so the config stays in configManager
+	// when the HTTPRoute is deleted.
+	require.NoError(t, d.applyResourceState(gateway, configs, []string{adctypes.TypeSSL}, &adctypes.Resources{}, gwLabels, pluginsFromGatewayProxy))
+
+	resources := &adctypes.Resources{
+		Services: []*adctypes.Service{
+			{
+				Metadata: adctypes.Metadata{
+					ID:     "svc-pingsix-1",
+					Name:   "pingsix-svc",
+					Labels: routeLabels,
+				},
+				Hosts: []string{"example.com"},
+				Upstream: &adctypes.Upstream{
+					Metadata: adctypes.Metadata{ID: "up-pingsix-1", Name: "pingsix-up"},
+					Nodes:    adctypes.UpstreamNodes{{Host: "127.0.0.1", Port: 8080, Weight: 100}},
+					Type:     adctypes.Roundrobin,
+					Scheme:   "http",
+				},
+				Routes: []*adctypes.Route{
+					{
+						Metadata: adctypes.Metadata{
+							ID:     "route-pingsix-1",
+							Name:   "pingsix-route",
+							Labels: routeLabels,
+						},
+						Uris: []string{"/api"},
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, d.applyResourceState(route, configs, []string{adctypes.TypeService}, resources, routeLabels, pluginsNone))
+
+	// First sync creates service and route, and publishes exactly one barrier.
+	require.NoError(t, d.sync(ctx))
+	require.True(t, d.Healthy())
+
+	etcdCli, err := clientv3.New(clientv3.Config{Endpoints: []string{addr}, DialTimeout: time.Second})
+	require.NoError(t, err)
+	defer func() { _ = etcdCli.Close() }()
+
+	svcResp, err := etcdCli.Get(ctx, "/apisix/services/svc-pingsix-1")
+	require.NoError(t, err)
+	require.Len(t, svcResp.Kvs, 1, "service must exist in etcd after sync")
+
+	routeResp, err := etcdCli.Get(ctx, "/apisix/routes/route-pingsix-1")
+	require.NoError(t, err)
+	require.Len(t, routeResp.Kvs, 1, "route must exist in etcd after sync")
+
+	readBarrierGen := func() int64 {
+		resp, getErr := etcdCli.Get(ctx, "/apisix/.ingress_sync_barrier")
+		require.NoError(t, getErr)
+		require.Len(t, resp.Kvs, 1)
+		var v struct {
+			Generation int64 `json:"generation"`
+		}
+		require.NoError(t, json.Unmarshal(resp.Kvs[0].Value, &v))
+		return v.Generation
+	}
+	require.Equal(t, int64(1), readBarrierGen(), "non-empty sync round must not publish a redundant barrier")
+
+	// Second sync with unchanged state advances generation by 1 only.
+	require.NoError(t, d.sync(ctx))
+	require.Equal(t, int64(2), readBarrierGen())
+
+	// Delete the HTTPRoute and sync: both service and route must be removed from etcd.
+	_, err = d.removeResourceState(route, []string{adctypes.TypeService}, routeLabels, pluginsNone, false)
+	require.NoError(t, err)
+	require.NoError(t, d.sync(ctx))
+
+	svcResp, err = etcdCli.Get(ctx, "/apisix/services/svc-pingsix-1")
+	require.NoError(t, err)
+	require.Empty(t, svcResp.Kvs, "deleted service must be removed from etcd")
+
+	routeResp, err = etcdCli.Get(ctx, "/apisix/routes/route-pingsix-1")
+	require.NoError(t, err)
+	require.Empty(t, routeResp.Kvs, "deleted route must be removed from etcd")
 }

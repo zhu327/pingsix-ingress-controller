@@ -80,21 +80,28 @@ func (d *differ) Diff(newResources *TransferredResources, opts *DiffOptions) ([]
 
 	// Filter resource types to diff
 	typesToDiff := make(map[string]bool)
-	if len(opts.Types) > 0 {
+	if opts != nil && len(opts.Types) > 0 {
 		for _, t := range opts.Types {
 			typesToDiff[t] = true
 		}
 	}
 
-	// Build KindSelector from labels if provided
+	// Build KindSelector from labels only when at least one kind/namespace/name
+	// label is present. Unrelated labels (such as managed-by) must not create
+	// an empty KindLabelSelector, which would match nothing in the cache index.
 	var listOpts []ListOption
-	if len(opts.Labels) > 0 {
-		kindSelector := &KindLabelSelector{
-			Kind:      opts.Labels[label.LabelKind],
-			Namespace: opts.Labels[label.LabelNamespace],
-			Name:      opts.Labels[label.LabelName],
+	if opts != nil && len(opts.Labels) > 0 {
+		kind := opts.Labels[label.LabelKind]
+		namespace := opts.Labels[label.LabelNamespace]
+		name := opts.Labels[label.LabelName]
+		if kind != "" || namespace != "" || name != "" {
+			kindSelector := &KindLabelSelector{
+				Kind:      kind,
+				Namespace: namespace,
+				Name:      name,
+			}
+			listOpts = append(listOpts, kindSelector)
 		}
-		listOpts = append(listOpts, kindSelector)
 	}
 
 	// Diff routes

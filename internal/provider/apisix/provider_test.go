@@ -365,6 +365,8 @@ func TestPushConfigScopesAPISIXResources(t *testing.T) {
 		{"other backend", "custom", "apisix-standalone", true},
 		{"standalone", "apisix-standalone", "apisix", false},
 		{"default standalone", "", "apisix-standalone", false},
+		{"pingsix", "pingsix", "apisix", false},
+		{"default pingsix", "", "pingsix", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var received adcclient.ADCServerRequest

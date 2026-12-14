@@ -111,6 +111,12 @@ var (
 type KindExecutor struct {
 	log logr.Logger
 
+	// syncMu serializes diff -> adapter push -> barrier -> cache apply across
+	// concurrent callers (e.g. periodic sync and immediate delete sync).
+	// Lock ordering: always acquire syncMu before mu; EnsureStarted/Close do not
+	// take syncMu so shutdown can unblock an in-flight sync via serveDone.
+	syncMu sync.Mutex
+
 	mu        sync.Mutex
 	cache     kine.Cache
 	differ    kine.Differ
@@ -340,12 +346,12 @@ func (e *KindExecutor) Execute(ctx context.Context, _ adctypes.Config, resources
 
 // Validate implements the ADCExecutor interface. In pingsix (kine) mode there
 // is no separate ADC validation server to dry-run against, so validation
-// transfers the resources to their kine form without writing them to etcd:
-// anything the transfer rejects would fail the real sync too.
-func (e *KindExecutor) Validate(ctx context.Context, _ adctypes.Config, resources *adctypes.Resources, _ map[string]string, _ []string) error {
-	if err := e.EnsureStarted(); err != nil {
-		return err
-	}
+// transfers the resources to their kine form purely in memory without writing
+// to etcd: anything the transfer rejects would fail the real sync too.
+// It intentionally does NOT call EnsureStarted, because the admission webhook
+// owns its own Client/KindExecutor; starting an adapter here would collide on
+// ETCD_ADAPTER_ADDR on the leader pod or start an empty adapter on followers.
+func (e *KindExecutor) Validate(_ context.Context, _ adctypes.Config, resources *adctypes.Resources, _ map[string]string, _ []string) error {
 	if resources == nil {
 		return nil
 	}
@@ -356,9 +362,15 @@ func (e *KindExecutor) Validate(ctx context.Context, _ adctypes.Config, resource
 }
 
 func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
 	e.mu.Lock()
 	ada := e.adapter
 	endpoint := e.endpoint
+	differ := e.differ
+	cache := e.cache
+	serveDone := e.serveDone
 	e.mu.Unlock()
 	if ada == nil {
 		return errors.New("etcd adapter is not started")
@@ -377,7 +389,7 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 		Labels: labels,
 		Types:  kineTypes,
 	}
-	events, err := e.differ.Diff(transferredResources, diffOpts)
+	events, err := differ.Diff(transferredResources, diffOpts)
 	if err != nil {
 		return fmt.Errorf("failed to diff resources: %w", err)
 	}
@@ -406,18 +418,20 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 	select {
 	case ada.EventCh() <- adapterEvents:
 		e.log.Info("successfully sent events to etcd adapter")
+	case <-serveDone:
+		return errors.New("etcd adapter stopped while sending events")
 	case <-time.After(adapterEventTimeout):
 		return fmt.Errorf("timeout sending events to etcd adapter after %s", adapterEventTimeout)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 
-	if err := e.waitForSyncBarrier(ctx, endpoint, generation); err != nil {
+	if err := e.waitForSyncBarrier(ctx, serveDone, endpoint, generation); err != nil {
 		return fmt.Errorf("sync barrier failed: %w", err)
 	}
 
 	for _, event := range events {
-		if err := e.applyCacheChange(event); err != nil {
+		if err := applyCacheChange(cache, event); err != nil {
 			e.log.Error(err, "failed to apply cache change after barrier", "event", event)
 			return fmt.Errorf("failed to apply cache change: %w", err)
 		}
@@ -435,9 +449,13 @@ func (e *KindExecutor) PublishSyncMarker(ctx context.Context) error {
 		return err
 	}
 
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
 	e.mu.Lock()
 	ada := e.adapter
 	endpoint := e.endpoint
+	serveDone := e.serveDone
 	e.mu.Unlock()
 	if ada == nil {
 		return errors.New("etcd adapter is not started")
@@ -451,13 +469,15 @@ func (e *KindExecutor) PublishSyncMarker(ctx context.Context) error {
 	select {
 	case ada.EventCh() <- []*adapter.Event{markerEvent}:
 		e.log.V(1).Info("published sync barrier key", "generation", generation)
+	case <-serveDone:
+		return errors.New("etcd adapter stopped while publishing sync barrier")
 	case <-time.After(adapterEventTimeout):
 		return fmt.Errorf("timeout publishing sync barrier after %s", adapterEventTimeout)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 
-	if err := e.waitForSyncBarrier(ctx, endpoint, generation); err != nil {
+	if err := e.waitForSyncBarrier(ctx, serveDone, endpoint, generation); err != nil {
 		return fmt.Errorf("sync barrier failed: %w", err)
 	}
 	return nil
@@ -487,7 +507,7 @@ type syncBarrierValue struct {
 	Generation int64 `json:"generation"`
 }
 
-func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, endpoint string, generation int64) error {
+func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, serveDone <-chan struct{}, endpoint string, generation int64) error {
 	barrierCtx, cancel := context.WithTimeout(ctx, markerBarrierTimeout)
 	defer cancel()
 
@@ -520,6 +540,8 @@ func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, endpoint string, 
 		}
 
 		select {
+		case <-serveDone:
+			return errors.New("etcd adapter stopped while waiting for sync barrier")
 		case <-barrierCtx.Done():
 			return fmt.Errorf("timed out waiting for sync barrier generation %d: %w", generation, barrierCtx.Err())
 		case <-ticker.C:
@@ -559,12 +581,12 @@ func (e *KindExecutor) convertADCTypesToKineTypes(adcTypes []string) []string {
 	return kineTypes
 }
 
-func (e *KindExecutor) applyCacheChange(event kine.Event) error {
+func applyCacheChange(cache kine.Cache, event kine.Event) error {
 	switch event.Type {
 	case kine.EventTypeCreate, kine.EventTypeUpdate:
-		return e.cache.Insert(event.NewValue)
+		return cache.Insert(event.NewValue)
 	case kine.EventTypeDelete:
-		return e.cache.Delete(event.OldValue)
+		return cache.Delete(event.OldValue)
 	default:
 		return fmt.Errorf("unknown event type: %s", event.Type)
 	}

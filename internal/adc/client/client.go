@@ -38,11 +38,11 @@ import (
 	pkgmetrics "github.com/apache/apisix-ingress-controller/pkg/metrics"
 )
 
-// backendPingSIX selects the in-process KindExecutor instead of the HTTP ADC
+// BackendPingSIX selects the in-process KindExecutor instead of the HTTP ADC
 // executor. It is the DefaultBackendMode the pingsix provider registers with;
 // there is no ADC server in this mode, resources go straight to the embedded
 // etcd adapter.
-const backendPingSIX = "pingsix"
+const BackendPingSIX = "pingsix"
 
 // ClosableExecutor is an optional interface for executors that need cleanup
 // and can report readiness (the pingsix KindExecutor).
@@ -77,7 +77,7 @@ func New(log logr.Logger, defaultMode string, timeout time.Duration) (*Client, e
 	logger.Info("ADC client initialized")
 
 	var executor ADCExecutor
-	if defaultMode == backendPingSIX {
+	if defaultMode == BackendPingSIX {
 		kindExec, err := NewKindExecutor(log)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create kind executor: %w", err)

@@ -22,6 +22,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func TestKindExecutor_LazyStartAndHealthy(t *testing.T) {
 func TestClientPingSIXWiring(t *testing.T) {
 	t.Setenv(envEtcdAdapterAddr, "127.0.0.1:0")
 
-	cli, err := New(logr.Discard(), backendPingSIX, time.Second)
+	cli, err := New(logr.Discard(), BackendPingSIX, time.Second)
 	require.NoError(t, err)
 	_, isKind := cli.executor.(*KindExecutor)
 	require.True(t, isKind, "pingsix mode must select KindExecutor")
@@ -160,6 +161,73 @@ func TestKindExecutor_RebuildCacheOnAdapterRestart(t *testing.T) {
 	require.NoError(t, assertEtcdKeyExists(ctx, e.endpoint, "/apisix/routes/"+routeHash))
 
 	require.NoError(t, e.Close(ctx))
+}
+
+func TestKindExecutor_ValidateDoesNotStartAdapter(t *testing.T) {
+	t.Setenv(envEtcdAdapterAddr, "127.0.0.1:0")
+
+	// Start a primary executor (simulating leader provider) and bind its address.
+	leader, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	defer func() { _ = leader.Close(ctx) }()
+	require.NoError(t, leader.EnsureStarted())
+
+	// Point ETCD_ADAPTER_ADDR at the leader's already-bound address. A second
+	// executor (simulating admission webhook) must still Validate purely in
+	// memory without attempting to bind the port or starting an adapter.
+	t.Setenv(envEtcdAdapterAddr, leader.endpoint)
+	webhookExec, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+
+	require.NoError(t, webhookExec.Validate(ctx, adctypes.Config{}, sampleADCResources(), nil, nil))
+	require.False(t, webhookExec.running.Load(), "Validate must not start the etcd adapter")
+	require.False(t, webhookExec.Healthy(), "Validate must not mark executor healthy")
+
+	// Invalid resource (service missing upstream) must fail transfer validation.
+	invalid := &adctypes.Resources{
+		Services: []*adctypes.Service{{Metadata: adctypes.Metadata{Name: "bad-svc"}}},
+	}
+	require.Error(t, webhookExec.Validate(ctx, adctypes.Config{}, invalid, nil, nil))
+	require.False(t, webhookExec.running.Load())
+}
+
+func TestKindExecutor_ConcurrentSyncAndPublishMarker(t *testing.T) {
+	t.Setenv(envEtcdAdapterAddr, "127.0.0.1:0")
+
+	e, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	defer func() { _ = e.Close(ctx) }()
+
+	require.NoError(t, e.EnsureStarted())
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 4 {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			res := sampleADCResources()
+			res.Services[0].Hosts = []string{fmt.Sprintf("host-%d.example.com", idx)}
+			if err := e.ExecuteDirect(ctx, res, nil, nil); err != nil {
+				errs <- err
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			if err := e.PublishSyncMarker(ctx); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
 }
 
 func sampleADCResources() *adctypes.Resources {

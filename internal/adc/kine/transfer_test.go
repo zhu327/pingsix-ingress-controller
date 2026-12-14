@@ -606,6 +606,26 @@ func TestConvertTimeout(t *testing.T) {
 	if nilResult != nil {
 		t.Error("Expected nil for nil input")
 	}
+
+	// Test sub-second and fractional timeouts are rounded up so they are not
+	// truncated to 0 and omitted on serialization.
+	frac := convertTimeout(&adc.Timeout{
+		Connect: 0.5,
+		Send:    1.2,
+		Read:    0,
+	})
+	if frac.Connect != 1 || frac.Send != 2 || frac.Read != 0 {
+		t.Errorf("Expected {1, 2, 0} for fractional timeout, got %+v", frac)
+	}
+
+	neg := convertTimeout(&adc.Timeout{
+		Connect: -1,
+		Send:    -0.5,
+		Read:    0.001,
+	})
+	if neg.Connect != 0 || neg.Send != 0 || neg.Read != 1 {
+		t.Errorf("Expected {0, 0, 1}, got %+v", neg)
+	}
 }
 
 func TestConvertScheme(t *testing.T) {

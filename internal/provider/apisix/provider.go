@@ -445,9 +445,10 @@ func (d *apisixProvider) pushConfig(ctx context.Context, input adcclient.SyncInp
 		backend = d.DefaultBackendMode
 	}
 
-	if backend != adcclient.BackendAPISIXStandalone {
+	if backend != adcclient.BackendAPISIXStandalone && backend != adcclient.BackendPingSIX {
 		// Scope both regular syncs and empty-config cleanup to controller-owned resources;
-		// only standalone, which replaces the whole configuration, stays unscoped.
+		// standalone replaces the whole configuration and pingsix owns its embedded
+		// etcd-adapter exclusively, so neither needs a managed-by selector.
 		// ADC does not apply label selectors to global rules or plugin metadata.
 		input.Labels = maps.Clone(input.Labels)
 		if input.Labels == nil {
@@ -641,14 +642,16 @@ func (d *apisixProvider) sync(ctx context.Context) error {
 		return errors.Join(errs...)
 	}
 
-	// The round pushed successfully (possibly zero configs, in which case no
-	// per-config barrier ran at all). Publish the sync barrier before
-	// MarkSynced so executor readiness is never advertised ahead of the data
-	// plane having consumed this round; consumers learn readiness from the
-	// etcd-serving label, not from the barrier key itself. Both calls are
-	// no-ops for executors without leader-aware state.
-	if err := d.client.PublishSyncMarker(ctx); err != nil {
-		return fmt.Errorf("publish sync barrier: %w", err)
+	// When no config pushed this round (e.g. zero configs), no per-config
+	// barrier ran. Publish the sync barrier before MarkSynced so executor
+	// readiness is never advertised ahead of the data plane having consumed
+	// this round; consumers learn readiness from the etcd-serving label, not
+	// from the barrier key itself. Both calls are no-ops for executors without
+	// leader-aware state.
+	if len(results) == 0 {
+		if err := d.client.PublishSyncMarker(ctx); err != nil {
+			return fmt.Errorf("publish sync barrier: %w", err)
+		}
 	}
 	d.client.MarkSynced()
 	return nil

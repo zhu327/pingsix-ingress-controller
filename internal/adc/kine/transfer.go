@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/apache/apisix-ingress-controller/api/adc"
@@ -241,16 +242,24 @@ func convertPassHost(passHost string) UpstreamPassHost {
 
 // convertTimeout converts ADC Timeout to Kine Timeout. ADC timeouts are
 // float64 since they may carry fractional seconds; the kine/PingSIX form is
-// whole seconds, so the fraction is truncated on conversion.
+// whole seconds, so positive fractional values are rounded up via math.Ceil
+// to ensure sub-second timeouts (e.g. 500ms) are not truncated to 0 and omitted.
 func convertTimeout(adcTimeout *adc.Timeout) *Timeout {
 	if adcTimeout == nil {
 		return nil
 	}
 	return &Timeout{
-		Connect: int(adcTimeout.Connect),
-		Send:    int(adcTimeout.Send),
-		Read:    int(adcTimeout.Read),
+		Connect: convertTimeoutSeconds(adcTimeout.Connect),
+		Send:    convertTimeoutSeconds(adcTimeout.Send),
+		Read:    convertTimeoutSeconds(adcTimeout.Read),
 	}
+}
+
+func convertTimeoutSeconds(v float64) int {
+	if v <= 0 {
+		return 0
+	}
+	return int(math.Ceil(v))
 }
 
 // convertHealthCheck converts ADC health check to Kine health check

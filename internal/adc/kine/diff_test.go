@@ -6,6 +6,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/apache/apisix-ingress-controller/api/adc"
+	"github.com/apache/apisix-ingress-controller/internal/controller/label"
 )
 
 const (
@@ -727,5 +728,76 @@ func TestCmpEqual(t *testing.T) {
 
 	if cmp.Equal(route1, route3) {
 		t.Error("expected route1 and route3 to be different")
+	}
+}
+
+func TestDiff_IgnoresNonKindLabels(t *testing.T) {
+	cache, err := NewMemDBCache()
+	if err != nil {
+		t.Fatalf("failed to create cache: %v", err)
+	}
+
+	resLabels := map[string]string{
+		label.LabelKind:      "HTTPRoute",
+		label.LabelNamespace: "default",
+		label.LabelName:      "my-route",
+		label.LabelManagedBy: label.LabelManagedByValue,
+	}
+	existingRoute := &Route{
+		Metadata: adc.Metadata{
+			ID:     "route1",
+			Name:   "test-route",
+			Labels: resLabels,
+		},
+		URIs: []string{"/test"},
+	}
+	existingService := &Service{
+		Metadata: adc.Metadata{
+			ID:     "svc1",
+			Name:   "test-svc",
+			Labels: resLabels,
+		},
+		Hosts: []string{"example.com"},
+	}
+	if err := cache.InsertRoute(existingRoute); err != nil {
+		t.Fatalf("failed to insert route: %v", err)
+	}
+	if err := cache.InsertService(existingService); err != nil {
+		t.Fatalf("failed to insert service: %v", err)
+	}
+
+	differ := NewDiffer(cache)
+	// Passing only non-kind labels (e.g. managed-by) must not build an empty
+	// KindLabelSelector that hides cached resources.
+	opts := &DiffOptions{
+		Labels: map[string]string{
+			label.LabelManagedBy: label.LabelManagedByValue,
+		},
+	}
+
+	// Identical resources -> zero events (no spurious CREATEs).
+	events, err := differ.Diff(&TransferredResources{
+		Routes:   []*Route{existingRoute},
+		Services: []*Service{existingService},
+	}, opts)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events for unchanged resources, got %d: %+v", len(events), events)
+	}
+
+	// Empty new resources -> DELETE events for both cached resources.
+	events, err = differ.Diff(&TransferredResources{}, opts)
+	if err != nil {
+		t.Fatalf("diff delete failed: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 delete events, got %d: %+v", len(events), events)
+	}
+	for _, ev := range events {
+		if ev.Type != EventTypeDelete {
+			t.Errorf("expected DELETE event, got %s for %s/%s", ev.Type, ev.ResourceType, ev.ResourceID)
+		}
 	}
 }

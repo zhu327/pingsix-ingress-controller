@@ -510,3 +510,62 @@ func TestCacheDeepCopy(t *testing.T) {
 		t.Error("EnableWebsocket was not copied (deep copy failed)")
 	}
 }
+
+func TestCache_HealthCheckPassiveDeepCopy(t *testing.T) {
+	cache, err := NewMemDBCache()
+	if err != nil {
+		t.Fatalf("Failed to create cache: %v", err)
+	}
+
+	upstream := &Upstream{
+		Metadata: adc.Metadata{ID: "up-passive", Name: "passive-upstream"},
+		Nodes:    map[string]uint32{"127.0.0.1:8080": 100},
+		Checks: &HealthCheck{
+			Passive: &PassiveCheck{
+				Type: PassiveCheckTypeHTTP,
+				Healthy: &PassiveHealthy{
+					HTTPStatuses: []uint32{200, 201},
+					Successes:    3,
+				},
+				Unhealthy: &PassiveUnhealthy{
+					HTTPStatuses: []uint32{500, 503},
+					HTTPFailures: 5,
+					TCPFailures:  2,
+					Timeouts:     4,
+				},
+			},
+		},
+	}
+
+	if err := cache.InsertUpstream(upstream); err != nil {
+		t.Fatalf("InsertUpstream failed: %v", err)
+	}
+
+	got, err := cache.GetUpstream("up-passive")
+	if err != nil {
+		t.Fatalf("GetUpstream failed: %v", err)
+	}
+	if got.Checks == nil || got.Checks.Passive == nil {
+		t.Fatal("Passive health check was lost during DeepCopy")
+	}
+	if got.Checks.Passive.Type != PassiveCheckTypeHTTP ||
+		got.Checks.Passive.Healthy.Successes != 3 ||
+		len(got.Checks.Passive.Healthy.HTTPStatuses) != 2 ||
+		got.Checks.Passive.Unhealthy.HTTPFailures != 5 ||
+		got.Checks.Passive.Unhealthy.TCPFailures != 2 ||
+		got.Checks.Passive.Unhealthy.Timeouts != 4 {
+		t.Fatalf("Passive health check values mismatch: %+v", got.Checks.Passive)
+	}
+
+	// Mutating retrieved copy must not mutate cached entry.
+	got.Checks.Passive.Healthy.HTTPStatuses[0] = 999
+	got.Checks.Passive.Unhealthy.Timeouts = 99
+
+	got2, err := cache.GetUpstream("up-passive")
+	if err != nil {
+		t.Fatalf("second GetUpstream failed: %v", err)
+	}
+	if got2.Checks.Passive.Healthy.HTTPStatuses[0] != 200 || got2.Checks.Passive.Unhealthy.Timeouts != 4 {
+		t.Fatalf("Passive health check was mutated through retrieved copy: %+v", got2.Checks.Passive)
+	}
+}
