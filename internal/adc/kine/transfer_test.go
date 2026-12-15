@@ -687,7 +687,10 @@ func TestConvertUpstreamWithoutID(t *testing.T) {
 		},
 	}
 
-	result := convertUpstream(adcUpstream, adcSvc)
+	result, err := convertUpstream(adcUpstream, adcSvc)
+	if err != nil {
+		t.Fatalf("convertUpstream failed: %v", err)
+	}
 
 	if result == nil {
 		t.Fatal("Result should not be nil")
@@ -724,7 +727,10 @@ func TestConvertUpstreamWithID(t *testing.T) {
 		},
 	}
 
-	result := convertUpstream(adcUpstream, adcSvc)
+	result, err := convertUpstream(adcUpstream, adcSvc)
+	if err != nil {
+		t.Fatalf("convertUpstream failed: %v", err)
+	}
 
 	if result == nil {
 		t.Fatal("Result should not be nil")
@@ -781,7 +787,10 @@ func TestConvertUpstreamWithHealthCheck(t *testing.T) {
 		},
 	}
 
-	result := convertUpstream(adcUpstream, adcSvc)
+	result, err := convertUpstream(adcUpstream, adcSvc)
+	if err != nil {
+		t.Fatalf("convertUpstream failed: %v", err)
+	}
 
 	if result == nil {
 		t.Fatal("Result should not be nil")
@@ -937,68 +946,17 @@ func TestTransferSSLSingleCertificateWithoutID(t *testing.T) {
 }
 
 func TestTransferSSLMultipleCertificates(t *testing.T) {
-	// Test SSL with multiple certificates
+	// PingSIX rejects duplicate SNIs, so multiple certificates per SSL fail closed.
 	adcSSL := &adc.SSL{
-		Metadata: adc.Metadata{
-			Name: "multi-cert-ssl",
-			Desc: "SSL with multiple certificates",
-		},
+		Metadata: adc.Metadata{Name: "multi-cert-ssl"},
 		Certificates: []adc.Certificate{
-			{
-				Certificate: "cert-1",
-				Key:         "key-1",
-			},
-			{
-				Certificate: "cert-2",
-				Key:         "key-2",
-			},
-			{
-				Certificate: "cert-3",
-				Key:         "key-3",
-			},
+			{Certificate: "cert-1", Key: "key-1"},
+			{Certificate: "cert-2", Key: "key-2"},
 		},
-		Snis: []string{"example.com", "example.org"},
+		Snis: []string{"example.com"},
 	}
-
-	kineSSLs, err := TransferSSL(adcSSL)
-	if err != nil {
-		t.Fatalf("TransferSSL failed: %v", err)
-	}
-
-	// Should create 3 Kine SSLs (one for each certificate)
-	if len(kineSSLs) != 3 {
-		t.Fatalf("Expected 3 SSLs, got %d", len(kineSSLs))
-	}
-
-	// Check each SSL
-	for i, kineSSL := range kineSSLs {
-		// ID should be generated with index
-		expectedID := sha1Hash(fmt.Sprintf("multi-cert-ssl.%d", i))
-		if kineSSL.ID != expectedID {
-			t.Errorf("SSL %d: Expected ID %s, got %s", i, expectedID, kineSSL.ID)
-		}
-
-		// All should have the same name
-		if kineSSL.Name != "multi-cert-ssl" {
-			t.Errorf("SSL %d: Expected name 'multi-cert-ssl', got '%s'", i, kineSSL.Name)
-		}
-
-		// All should have the same SNIs
-		if len(kineSSL.SNIs) != 2 {
-			t.Errorf("SSL %d: Expected 2 SNIs, got %d", i, len(kineSSL.SNIs))
-		}
-
-		// Check certificate content
-		expectedCert := fmt.Sprintf("cert-%d", i+1)
-		if kineSSL.Cert != expectedCert {
-			t.Errorf("SSL %d: Expected cert '%s', got '%s'", i, expectedCert, kineSSL.Cert)
-		}
-
-		// Check key content
-		expectedKey := fmt.Sprintf("key-%d", i+1)
-		if kineSSL.Key != expectedKey {
-			t.Errorf("SSL %d: Expected key '%s', got '%s'", i, expectedKey, kineSSL.Key)
-		}
+	if _, err := TransferSSL(adcSSL); err == nil {
+		t.Fatal("Expected error for SSL with multiple certificates")
 	}
 }
 
@@ -1048,30 +1006,19 @@ func TestTransferSSLNil(t *testing.T) {
 }
 
 func TestTransferSSLClientCertificate(t *testing.T) {
-	// Test with client certificate - should be ignored (return nil, nil)
+	// PingSIX has no client-cert SSL resource; fail closed rather than dropping mTLS.
 	clientType := adc.Client
 	adcSSL := &adc.SSL{
-		Metadata: adc.Metadata{
-			ID:   "client-cert-id",
-			Name: "client-cert",
-		},
-		Type: &clientType,
-		Certificates: []adc.Certificate{
-			{
-				Certificate: "-----BEGIN CERTIFICATE-----\nclient-cert\n-----END CERTIFICATE-----",
-				Key:         "-----BEGIN PRIVATE KEY-----\nclient-key\n-----END PRIVATE KEY-----",
-			},
-		},
+		Metadata: adc.Metadata{ID: "client-cert-id", Name: "client-cert"},
+		Type:     &clientType,
+		Certificates: []adc.Certificate{{
+			Certificate: "-----BEGIN CERTIFICATE-----\nclient-cert\n-----END CERTIFICATE-----",
+			Key:         "-----BEGIN PRIVATE KEY-----\nclient-key\n-----END PRIVATE KEY-----",
+		}},
 		Snis: []string{"client.example.com"},
 	}
-
-	kineSSLs, err := TransferSSL(adcSSL)
-	if err != nil {
-		t.Fatalf("TransferSSL should not fail for client certificate: %v", err)
-	}
-
-	if kineSSLs != nil {
-		t.Errorf("Expected nil result for client certificate, got %d SSLs", len(kineSSLs))
+	if _, err := TransferSSL(adcSSL); err == nil {
+		t.Fatal("Expected error for client certificate SSL")
 	}
 }
 

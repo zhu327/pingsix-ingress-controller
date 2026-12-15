@@ -61,7 +61,7 @@ namespace_selector: []                  # Label selectors of the namespaces whos
 
 provider:
   type: "apisix"                        # Provider type.
-                                        # Value can be "apisix" or "apisix-standalone".
+                                        # Value can be "apisix", "apisix-standalone", or "pingsix".
 
   sync_period: 1h                       # The period between two consecutive syncs.
                                         # The default value is 1 hour, which means the controller will not sync.

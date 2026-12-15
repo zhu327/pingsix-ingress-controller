@@ -264,6 +264,18 @@ func (c *Client) Close(ctx context.Context) error {
 	return nil
 }
 
+// UsesExternalEtcd reports whether the pingsix backend is configured to write
+// directly to an external etcd instead of serving an embedded etcd endpoint.
+func (c *Client) UsesExternalEtcd() bool {
+	if c == nil {
+		return false
+	}
+	if e, ok := c.executor.(interface{ UsesExternalEtcd() bool }); ok {
+		return e.UsesExternalEtcd()
+	}
+	return false
+}
+
 // Healthy reports whether the executor is healthy. Executors without a
 // health state (the HTTP ADC executor) are always healthy from this
 // process's point of view.

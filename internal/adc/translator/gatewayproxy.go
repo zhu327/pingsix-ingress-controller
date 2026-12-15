@@ -39,6 +39,14 @@ import (
 )
 
 func (t *Translator) TranslateGatewayProxyToConfig(tctx *provider.TranslateContext, gatewayProxy *v1alpha1.GatewayProxy, resolveEndpoints bool) (*types.Config, error) {
+	return t.TranslateGatewayProxyToConfigForProvider(tctx, gatewayProxy, resolveEndpoints, "")
+}
+
+// TranslateGatewayProxyToConfigForProvider translates a GatewayProxy using the
+// controller's configured default backend mode. PingSIX mode does not require
+// an APISIX Admin API token or control-plane endpoint because the controller
+// itself serves the PingSIX configuration store in-process.
+func (t *Translator) TranslateGatewayProxyToConfigForProvider(tctx *provider.TranslateContext, gatewayProxy *v1alpha1.GatewayProxy, resolveEndpoints bool, defaultMode string) (*types.Config, error) {
 	if gatewayProxy == nil || gatewayProxy.Spec.Provider == nil {
 		return nil, nil
 	}
@@ -48,6 +56,27 @@ func (t *Translator) TranslateGatewayProxyToConfig(tctx *provider.TranslateConte
 		return nil, nil
 	}
 	cp := provider.ControlPlane
+
+	effectiveMode := cp.Mode
+	if effectiveMode == "" {
+		effectiveMode = defaultMode
+	}
+	if defaultMode == string(config.ProviderTypePingSIX) && cp.Mode != "" && cp.Mode != string(config.ProviderTypePingSIX) {
+		return nil, fmt.Errorf("GatewayProxy provider mode %q is not supported by the pingsix provider", cp.Mode)
+	}
+	if defaultMode != "" && defaultMode != string(config.ProviderTypePingSIX) && effectiveMode == string(config.ProviderTypePingSIX) {
+		// Symmetric guard: a pingsix-mode GatewayProxy under an APISIX
+		// provider would otherwise produce a BackendType the HTTP ADC
+		// executor does not understand and fail obscurely downstream.
+		return nil, fmt.Errorf("GatewayProxy provider mode %q is not supported by the %s provider", cp.Mode, defaultMode)
+	}
+	if effectiveMode == string(config.ProviderTypePingSIX) {
+		cfg := &types.Config{
+			Name:        utils.NamespacedNameKind(gatewayProxy).String(),
+			BackendType: string(config.ProviderTypePingSIX),
+		}
+		return cfg, nil
+	}
 
 	cfg := types.Config{
 		Name:        utils.NamespacedNameKind(gatewayProxy).String(),

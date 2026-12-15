@@ -329,3 +329,157 @@ func TestPingSIXProviderSyncUpdateAndDelete(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, routeResp.Kvs, "deleted route must be removed from etcd")
 }
+
+func TestPingSIXProviderMergesMultipleGatewayProxyConfigs(t *testing.T) {
+	addr := reserveLocalAddr(t)
+	t.Setenv("ETCD_ADAPTER_ADDR", addr)
+	t.Setenv("APISIX_KEY_PREFIX", "/apisix")
+
+	cli, err := adcclient.New(logr.Discard(), adcclient.BackendPingSIX, time.Second)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	defer func() { _ = cli.Close(ctx) }()
+
+	d := &apisixProvider{
+		client:           cli,
+		store:            cache.NewStore(logr.Discard()),
+		configManager:    common.NewConfigManager[internaltypes.NamespacedNameKind, adctypes.Config](),
+		syncLocks:        newKeyedMutex(),
+		standaloneSyncer: adcclient.NewStandaloneSyncer(cli, logr.Discard()),
+		updater:          noopStatusUpdater{},
+		Options:          provider.Options{DefaultBackendMode: adcclient.BackendPingSIX},
+		syncCh:           make(chan struct{}, 1),
+		log:              logr.Discard(),
+	}
+
+	makeConfig := func(name string) map[internaltypes.NamespacedNameKind]adctypes.Config {
+		proxy := internaltypes.NamespacedNameKind{Kind: internaltypes.KindGatewayProxy, Namespace: "default", Name: name}
+		return map[internaltypes.NamespacedNameKind]adctypes.Config{
+			proxy: {Name: proxy.String(), BackendType: adcclient.BackendPingSIX},
+		}
+	}
+	routeKey := func(name string) internaltypes.NamespacedNameKind {
+		return internaltypes.NamespacedNameKind{Kind: internaltypes.KindHTTPRoute, Namespace: "default", Name: name}
+	}
+	labelsFor := func(rk internaltypes.NamespacedNameKind) map[string]string {
+		return map[string]string{
+			label.LabelKind:      rk.Kind,
+			label.LabelNamespace: rk.Namespace,
+			label.LabelName:      rk.Name,
+		}
+	}
+	addService := func(configName, svcID, routeID, path string) internaltypes.NamespacedNameKind {
+		rk := routeKey(configName + "-route")
+		labels := labelsFor(rk)
+		resources := &adctypes.Resources{Services: []*adctypes.Service{{
+			Metadata: adctypes.Metadata{ID: svcID, Name: svcID, Labels: labels},
+			Hosts:    []string{svcID + ".example.com"},
+			Upstream: &adctypes.Upstream{
+				Metadata: adctypes.Metadata{ID: "up-" + svcID, Name: "up-" + svcID},
+				Nodes:    adctypes.UpstreamNodes{{Host: "127.0.0.1", Port: 8080, Weight: 1}},
+				Type:     adctypes.Roundrobin,
+				Scheme:   "http",
+			},
+			Routes: []*adctypes.Route{{
+				Metadata: adctypes.Metadata{ID: routeID, Name: routeID, Labels: labels},
+				Uris:     []string{path},
+			}},
+		}}}
+		require.NoError(t, d.applyResourceState(rk, makeConfig(configName), []string{adctypes.TypeService}, resources, labels, pluginsNone))
+		return rk
+	}
+	rk1 := addService("gp1", "svc-gp1", "route-gp1", "/one")
+	addService("gp2", "svc-gp2", "route-gp2", "/two")
+
+	require.NoError(t, d.sync(ctx))
+
+	etcdCli, err := clientv3.New(clientv3.Config{Endpoints: []string{addr}, DialTimeout: time.Second})
+	require.NoError(t, err)
+	defer func() { _ = etcdCli.Close() }()
+	for _, key := range []string{"/apisix/services/svc-gp1", "/apisix/services/svc-gp2", "/apisix/routes/route-gp1", "/apisix/routes/route-gp2"} {
+		resp, getErr := etcdCli.Get(ctx, key)
+		require.NoError(t, getErr)
+		require.Len(t, resp.Kvs, 1, "merged pingsix graph must contain %s", key)
+	}
+
+	// Removing one config's service must keep the other config's resources.
+	_, err = d.removeResourceState(rk1, []string{adctypes.TypeService}, labelsFor(rk1), pluginsNone, false)
+	require.NoError(t, err)
+	require.NoError(t, d.sync(ctx))
+	resp, err := etcdCli.Get(ctx, "/apisix/services/svc-gp2")
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	resp, err = etcdCli.Get(ctx, "/apisix/services/svc-gp1")
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs)
+}
+
+func TestPingSIXProviderDeletingLastConfigClearsGraph(t *testing.T) {
+	addr := reserveLocalAddr(t)
+	t.Setenv("ETCD_ADAPTER_ADDR", addr)
+	t.Setenv("APISIX_KEY_PREFIX", "/apisix")
+
+	cli, err := adcclient.New(logr.Discard(), adcclient.BackendPingSIX, time.Second)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	defer func() { _ = cli.Close(ctx) }()
+
+	d := &apisixProvider{
+		client:           cli,
+		store:            cache.NewStore(logr.Discard()),
+		configManager:    common.NewConfigManager[internaltypes.NamespacedNameKind, adctypes.Config](),
+		syncLocks:        newKeyedMutex(),
+		standaloneSyncer: adcclient.NewStandaloneSyncer(cli, logr.Discard()),
+		updater:          noopStatusUpdater{},
+		Options:          provider.Options{DefaultBackendMode: adcclient.BackendPingSIX},
+		syncCh:           make(chan struct{}, 1),
+		log:              logr.Discard(),
+	}
+
+	proxy := internaltypes.NamespacedNameKind{Kind: internaltypes.KindGatewayProxy, Namespace: "default", Name: "gp1"}
+	rk := internaltypes.NamespacedNameKind{Kind: internaltypes.KindHTTPRoute, Namespace: "default", Name: "gp1-route"}
+	labels := map[string]string{
+		label.LabelKind:      rk.Kind,
+		label.LabelNamespace: rk.Namespace,
+		label.LabelName:      rk.Name,
+	}
+	resources := &adctypes.Resources{Services: []*adctypes.Service{{
+		Metadata: adctypes.Metadata{ID: "svc-gp1", Name: "svc-gp1", Labels: labels},
+		Hosts:    []string{"svc-gp1.example.com"},
+		Upstream: &adctypes.Upstream{
+			Metadata: adctypes.Metadata{ID: "up-svc-gp1", Name: "up-svc-gp1"},
+			Nodes:    adctypes.UpstreamNodes{{Host: "127.0.0.1", Port: 8080, Weight: 1}},
+			Type:     adctypes.Roundrobin,
+			Scheme:   "http",
+		},
+		Routes: []*adctypes.Route{{
+			Metadata: adctypes.Metadata{ID: "route-gp1", Name: "route-gp1", Labels: labels},
+			Uris:     []string{"/one"},
+		}},
+	}}}
+	configs := map[internaltypes.NamespacedNameKind]adctypes.Config{
+		proxy: {Name: proxy.String(), BackendType: adcclient.BackendPingSIX},
+	}
+	require.NoError(t, d.applyResourceState(rk, configs, []string{adctypes.TypeService}, resources, labels, pluginsNone))
+	require.NoError(t, d.sync(ctx))
+
+	etcdCli, err := clientv3.New(clientv3.Config{Endpoints: []string{addr}, DialTimeout: time.Second})
+	require.NoError(t, err)
+	defer func() { _ = etcdCli.Close() }()
+	resp, err := etcdCli.Get(ctx, "/apisix/services/svc-gp1")
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+
+	// Deleting the last GatewayProxy (its config disappears from the manager)
+	// must push the empty graph, not leave the old resources served forever.
+	d.configManager.Delete(proxy)
+	require.NoError(t, d.sync(ctx))
+	resp, err = etcdCli.Get(ctx, "/apisix/services/svc-gp1")
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs, "graph must be cleared when the last config is deleted")
+	resp, err = etcdCli.Get(ctx, "/apisix/routes/route-gp1")
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs)
+}

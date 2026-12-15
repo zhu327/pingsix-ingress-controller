@@ -584,15 +584,17 @@ func (u *Upstream) DeepCopy() *Upstream {
 		return nil
 	}
 	copied := &Upstream{
-		Metadata: copyMetadata(u.Metadata),
-		Nodes:    copyNodes(u.Nodes),
-		Type:     u.Type,
-		Checks:   u.Checks.DeepCopy(),
-		HashOn:   u.HashOn,
-		Key:      u.Key,
-		Scheme:   u.Scheme,
-		PassHost: u.PassHost,
-		Timeout:  copyTimeout(u.Timeout),
+		Metadata:     copyMetadata(u.Metadata),
+		Nodes:        copyNodes(u.Nodes),
+		NodePriority: copyNodePriorities(u.NodePriority),
+		Type:         u.Type,
+		Checks:       u.Checks.DeepCopy(),
+		HashOn:       u.HashOn,
+		Key:          u.Key,
+		Scheme:       u.Scheme,
+		PassHost:     u.PassHost,
+		Timeout:      copyTimeout(u.Timeout),
+		TLS:          copyUpstreamTLS(u.TLS),
 	}
 	if u.Retries != nil {
 		retries := *u.Retries
@@ -762,15 +764,33 @@ func copyTimeout(t *Timeout) *Timeout {
 	}
 }
 
-func copyNodes(nodes map[string]uint32) map[string]uint32 {
+func copyNodes(nodes Nodes) Nodes {
 	if nodes == nil {
 		return nil
 	}
-	copied := make(map[string]uint32, len(nodes))
+	copied := make(Nodes, len(nodes))
 	for k, v := range nodes {
 		copied[k] = v
 	}
 	return copied
+}
+
+func copyNodePriorities(priorities map[string]int8) map[string]int8 {
+	if priorities == nil {
+		return nil
+	}
+	copied := make(map[string]int8, len(priorities))
+	for k, v := range priorities {
+		copied[k] = v
+	}
+	return copied
+}
+
+func copyUpstreamTLS(t *UpstreamTLS) *UpstreamTLS {
+	if t == nil {
+		return nil
+	}
+	return &UpstreamTLS{ClientCert: t.ClientCert, ClientKey: t.ClientKey}
 }
 
 func copyUint32Slice(slice []uint32) []uint32 {

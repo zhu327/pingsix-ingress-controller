@@ -482,6 +482,21 @@ func (t *Translator) translateBackendRef(tctx *provider.TranslateContext, ref ga
 	return nodes, protocol, nil
 }
 
+// compressPingSIXPriority maps Gateway API's 39-bit route priority bitfield
+// (highest used bit is 38) into PingSIX's u32 priority without reordering
+// routes. The shift must be unconditional: compressing only the values above
+// math.MaxUint32 inverts the relative order of routes on opposite sides of
+// that threshold (e.g. a short exact-hostname route against a long wildcard
+// route). For the HTTPRoute bitfield the seven lowest bits are always zero
+// (every field starts at bit 7 or higher), so >>7 is lossless there and the
+// maximum value packs exactly into u32. GRPCRoute's bitfield carries useful
+// bits down to bit 5, so >>7 drops the lowest two rule-index bits; that keeps
+// the mapping monotonic and within u32 (its fields also pack to < 2^32 after
+// the shift), at the cost of tying rules that differ only in those bits.
+func compressPingSIXPriority(priority uint64) uint64 {
+	return priority >> 7
+}
+
 // calculateHTTPRoutePriority calculates the priority of the HTTP route.
 // ref: https://github.com/Kong/kubernetes-ingress-controller/blob/57472721319e2c63e56cb8540425257e8e02520f/internal/dataplane/translator/subtranslator/httproute_atc.go#L279-L296
 func calculateHTTPRoutePriority(match *gatewayv1.HTTPRouteMatch, ruleIndex int, hosts []string) uint64 {
@@ -767,6 +782,9 @@ func (t *Translator) TranslateHTTPRoute(tctx *provider.TranslateContext, httpRou
 
 			// Set the route priority
 			priority := calculateHTTPRoutePriority(&match, ruleIndex, hosts)
+			if t.PingSIX {
+				priority = compressPingSIXPriority(priority)
+			}
 			route.Priority = ptr.To(int64(priority))
 
 			routes = append(routes, route)

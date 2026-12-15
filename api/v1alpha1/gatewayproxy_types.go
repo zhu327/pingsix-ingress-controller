@@ -118,11 +118,14 @@ type ControlPlaneAuth struct {
 }
 
 // ControlPlaneProvider defines configuration for control plane provider.
-// +kubebuilder:validation:XValidation:rule="has(self.endpoints) != has(self.service)"
+// The has() guards are load-bearing: reading self.mode while it is absent is
+// a CEL evaluation error, and mode is optional for non-pingsix providers.
+// +kubebuilder:validation:XValidation:rule="(has(self.mode) && self.mode == 'pingsix') || (has(self.endpoints) != has(self.service))"
+// +kubebuilder:validation:XValidation:rule="(has(self.mode) && self.mode == 'pingsix') || has(self.auth)",message="auth must be specified, or set mode to pingsix (mode must be set explicitly for credential-less pingsix operation)"
 // +kubebuilder:validation:XValidation:rule="oldSelf == null || (!has(self.mode) && !has(oldSelf.mode)) || self.mode == oldSelf.mode",message="mode is immutable"
 type ControlPlaneProvider struct {
 	// Mode specifies the mode of control plane provider.
-	// Can be `apisix` or `apisix-standalone`.
+	// Can be `apisix`, `apisix-standalone`, or `pingsix`.
 	//
 	// +kubebuilder:validation:Optional
 	Mode string `json:"mode,omitempty"`
@@ -143,9 +146,10 @@ type ControlPlaneProvider struct {
 	// +optional
 	CaCert *ControlPlaneCaCert `json:"caCert,omitempty"`
 
-	// Auth specifies the authentication configuration.
-	// +kubebuilder:validation:Required
-	Auth ControlPlaneAuth `json:"auth"`
+	// Auth specifies the authentication configuration. Not required in
+	// pingsix mode, where the controller owns the embedded configuration store.
+	// +optional
+	Auth ControlPlaneAuth `json:"auth,omitempty"`
 }
 
 // ControlPlaneCaCert defines the CA certificate used to verify the control plane.

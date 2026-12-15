@@ -22,6 +22,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
+	internaltypes "github.com/apache/apisix-ingress-controller/internal/types"
 )
 
 func TestKindExecutor_LazyStartAndHealthy(t *testing.T) {
@@ -294,4 +296,227 @@ func assertEtcdKeyExists(ctx context.Context, endpoint, key string) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("etcd key %q not found on %s", key, endpoint)
+}
+
+func TestNormalizeKeyPrefix(t *testing.T) {
+	tests := map[string]string{
+		"":             "/apisix",
+		"apisix":       "/apisix",
+		"/apisix/":     "/apisix",
+		"/apisix//":    "/apisix",
+		"/pingsix/cm":  "/pingsix/cm",
+		"/":            "/",
+		"  /apisix/  ": "/apisix",
+	}
+	for in, want := range tests {
+		if got := normalizeKeyPrefix(in); got != want {
+			t.Errorf("normalizeKeyPrefix(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := kineKey("/apisix", "routes", "r1"); got != "/apisix/routes/r1" {
+		t.Errorf("kineKey = %q", got)
+	}
+	if got := kineKey("/", "routes", "r1"); got != "/routes/r1" {
+		t.Errorf("root kineKey = %q", got)
+	}
+}
+
+func TestKindExecutorValidateReturnsStructuredADCValidationErrors(t *testing.T) {
+	cli, err := New(logr.Discard(), BackendPingSIX, time.Second)
+	require.NoError(t, err)
+	resource := &adctypes.Resources{
+		Services: []*adctypes.Service{{
+			Metadata: adctypes.Metadata{ID: "svc", Name: "svc"},
+			Upstream: &adctypes.Upstream{
+				Metadata: adctypes.Metadata{ID: "up", Name: "up"},
+				Nodes:    adctypes.UpstreamNodes{{Host: "127.0.0.1", Port: 8080, Weight: 1}},
+			},
+			Routes: []*adctypes.Route{{
+				Metadata: adctypes.Metadata{ID: "r1", Name: "r1"},
+				Uris:     []string{"/api"},
+				Vars:     adctypes.Vars{{{StrVal: "http_x"}, {StrVal: "=="}, {StrVal: "1"}}},
+			}},
+		}},
+	}
+	err = cli.Validate(context.Background(), Task{
+		Name:      "test",
+		Configs:   map[internaltypes.NamespacedNameKind]adctypes.Config{{Kind: "GatewayProxy", Namespace: "default", Name: "gp"}: {Name: "gp", BackendType: BackendPingSIX}},
+		Resources: resource,
+	})
+	require.Error(t, err)
+	var validationErrs internaltypes.ADCValidationErrors
+	require.ErrorAs(t, err, &validationErrs)
+	require.NotEmpty(t, validationErrs.Errors)
+	require.NotEmpty(t, validationErrs.Errors[0].FailedErrors[0].ValidationErrors)
+	require.Contains(t, validationErrs.Errors[0].FailedErrors[0].ValidationErrors[0].Message, "vars")
+}
+
+func TestKindExecutorPrefixTrailingSlashAndIdempotentUpsert(t *testing.T) {
+	t.Setenv(envEtcdAdapterAddr, "127.0.0.1:0")
+	t.Setenv(envApisixKeyPrefix, "/apisix/")
+
+	e, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	defer func() { _ = e.Close(ctx) }()
+
+	resources := sampleADCResources()
+	require.NoError(t, e.ExecuteDirect(ctx, resources, nil, nil))
+	// Re-syncing with no changes must be safe.
+	require.NoError(t, e.ExecuteDirect(ctx, resources, nil, nil))
+	// Force a retry-like repeat after applying the same graph (idempotent upsert).
+	require.NoError(t, e.ExecuteDirect(ctx, resources, nil, nil))
+
+	cli, err := clientv3.New(clientv3.Config{Endpoints: []string{e.endpoint}, DialTimeout: time.Second})
+	require.NoError(t, err)
+	defer func() { _ = cli.Close() }()
+	resp, err := cli.Get(ctx, "/apisix/services/svc-restart-1")
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	badResp, err := cli.Get(ctx, "/apisix//services/svc-restart-1")
+	require.NoError(t, err)
+	require.Empty(t, badResp.Kvs, "trailing slash in APISIX_KEY_PREFIX must not create double-slash keys")
+}
+
+func TestKindExecutorExternalEtcdWriter(t *testing.T) {
+	addr := reserveLocalAddrForClientTest(t)
+	t.Setenv(envEtcdAdapterAddr, addr)
+	t.Setenv(envApisixKeyPrefix, "/apisix")
+
+	// Use the embedded adapter as a stand-in etcd server for the external
+	// writer integration test.
+	server, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, server.EnsureStarted())
+	defer func() { _ = server.Close(ctx) }()
+
+	t.Setenv(envExternalEtcdEndpoints, addr)
+	external, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	require.NotNil(t, external.externalCfg)
+	defer func() { _ = external.Close(ctx) }()
+
+	resources := sampleADCResources()
+	require.NoError(t, external.ExecuteDirect(ctx, resources, nil, nil))
+
+	cli, err := clientv3.New(clientv3.Config{Endpoints: []string{addr}, DialTimeout: time.Second})
+	require.NoError(t, err)
+	defer func() { _ = cli.Close() }()
+	resp, err := cli.Get(ctx, "/apisix/services/svc-restart-1")
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	guard, err := cli.Get(ctx, "/apisix/.pingsix_graph_revision")
+	require.NoError(t, err)
+	require.Len(t, guard.Kvs, 1)
+	require.Equal(t, externalEtcdGuardValue, string(guard.Kvs[0].Value))
+
+	// Deleting all resources removes the service key and advances the guard.
+	require.NoError(t, external.ExecuteDirect(ctx, &adctypes.Resources{}, nil, nil))
+	resp, err = cli.Get(ctx, "/apisix/services/svc-restart-1")
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs)
+}
+
+// TestKindExecutorExternalEtcdWriterLargeGraph exercises the chunked-commit
+// path: 60 services produce more than externalEtcdMaxTxnOps operations, so the
+// sync must span multiple transactions (or the sequential fallback when the
+// endpoint rejects multi-op txns) and still converge, including the delete-all
+// round afterwards.
+func TestKindExecutorExternalEtcdWriterLargeGraph(t *testing.T) {
+	addr := reserveLocalAddrForClientTest(t)
+	t.Setenv(envEtcdAdapterAddr, addr)
+	t.Setenv(envApisixKeyPrefix, "/apisix")
+
+	server, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	require.NoError(t, server.EnsureStarted())
+	defer func() { _ = server.Close(ctx) }()
+
+	t.Setenv(envExternalEtcdEndpoints, addr)
+	external, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	defer func() { _ = external.Close(ctx) }()
+
+	const n = 60
+	resources := &adctypes.Resources{}
+	for i := 0; i < n; i++ {
+		svcID := fmt.Sprintf("svc-large-%03d", i)
+		resources.Services = append(resources.Services, &adctypes.Service{
+			Metadata: adctypes.Metadata{ID: svcID, Name: svcID},
+			Hosts:    []string{svcID + ".example.com"},
+			Upstream: &adctypes.Upstream{
+				Metadata: adctypes.Metadata{ID: "up-" + svcID, Name: "up-" + svcID},
+				Nodes:    adctypes.UpstreamNodes{{Host: "127.0.0.1", Port: 8080, Weight: 1}},
+				Type:     adctypes.Roundrobin,
+				Scheme:   "http",
+			},
+			Routes: []*adctypes.Route{{
+				Metadata: adctypes.Metadata{ID: "route-" + svcID, Name: "route-" + svcID},
+				Uris:     []string{"/" + svcID},
+			}},
+		})
+	}
+	require.NoError(t, external.ExecuteDirect(ctx, resources, nil, nil))
+
+	cli, err := clientv3.New(clientv3.Config{Endpoints: []string{addr}, DialTimeout: time.Second})
+	require.NoError(t, err)
+	defer func() { _ = cli.Close() }()
+	for i := 0; i < n; i++ {
+		key := fmt.Sprintf("/apisix/services/svc-large-%03d", i)
+		resp, err := cli.Get(ctx, key)
+		require.NoError(t, err)
+		require.Len(t, resp.Kvs, 1, "missing %s after chunked external sync", key)
+	}
+
+	// Deleting everything exercises the chunked delete path too.
+	require.NoError(t, external.ExecuteDirect(ctx, &adctypes.Resources{}, nil, nil))
+	resp, err := cli.Get(ctx, "/apisix/services/", clientv3.WithPrefix())
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs, "chunked external delete must remove every service key")
+}
+
+func reserveLocalAddrForClientTest(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+func TestKindExecutorSyncReturnsResourceAttributedValidationError(t *testing.T) {
+	t.Setenv(envEtcdAdapterAddr, "127.0.0.1:0")
+	e, err := NewKindExecutor(logr.Discard())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	defer func() { _ = e.Close(ctx) }()
+
+	bad := &adctypes.Resources{
+		Services: []*adctypes.Service{{
+			Metadata: adctypes.Metadata{ID: "svc-bad", Name: "svc-bad"},
+			Upstream: &adctypes.Upstream{
+				Metadata: adctypes.Metadata{ID: "up-bad", Name: "up-bad"},
+				Nodes:    adctypes.UpstreamNodes{{Host: "127.0.0.1", Port: 8080, Weight: 1}},
+			},
+			Routes: []*adctypes.Route{{
+				Metadata: adctypes.Metadata{ID: "route-bad", Name: "route-bad"},
+				Uris:     []string{"/bad"},
+				Vars:     adctypes.Vars{{{StrVal: "http_x"}, {StrVal: "=="}, {StrVal: "1"}}},
+			}},
+		}},
+	}
+	err = e.ExecuteDirect(ctx, bad, nil, nil)
+	require.Error(t, err)
+	var execErr internaltypes.ADCExecutionServerAddrError
+	require.ErrorAs(t, err, &execErr)
+	require.NotEmpty(t, execErr.FailedStatuses)
+	require.Equal(t, adctypes.TypeRoute, execErr.FailedStatuses[0].Event.ResourceType)
+	require.Equal(t, "route-bad", execErr.FailedStatuses[0].Event.ResourceID)
+	require.Contains(t, execErr.FailedStatuses[0].Reason, "vars")
 }

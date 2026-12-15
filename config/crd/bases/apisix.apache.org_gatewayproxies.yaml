@@ -72,7 +72,9 @@ spec:
                       plane provider.
                     properties:
                       auth:
-                        description: Auth specifies the authentication configuration.
+                        description: |-
+                          Auth specifies the authentication configuration. Not required in
+                          pingsix mode, where the controller owns the embedded configuration store.
                         properties:
                           adminKey:
                             description: AdminKey specifies the admin key authentication
@@ -147,7 +149,7 @@ spec:
                       mode:
                         description: |-
                           Mode specifies the mode of control plane provider.
-                          Can be `apisix` or `apisix-standalone`.
+                          Can be `apisix`, `apisix-standalone`, or `pingsix`.
                         type: string
                       service:
                         properties:
@@ -167,11 +169,13 @@ spec:
                         description: TlsVerify specifies whether to verify the TLS
                           certificate of the control plane.
                         type: boolean
-                    required:
-                    - auth
                     type: object
                     x-kubernetes-validations:
-                    - rule: has(self.endpoints) != has(self.service)
+                    - rule: (has(self.mode) && self.mode == 'pingsix') || (has(self.endpoints)
+                        != has(self.service))
+                    - message: auth must be specified, or set mode to pingsix (mode
+                        must be set explicitly for credential-less pingsix operation)
+                      rule: (has(self.mode) && self.mode == 'pingsix') || has(self.auth)
                     - message: mode is immutable
                       rule: oldSelf == null || (!has(self.mode) && !has(oldSelf.mode))
                         || self.mode == oldSelf.mode

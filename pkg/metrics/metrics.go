@@ -87,6 +87,33 @@ var (
 			Help: "Current length of the status update queue",
 		},
 	)
+
+	// PingSIX controller-side validation errors counter
+	PingSIXValidationErrors = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "apisix_ingress_pingsix_validation_errors_total",
+			Help: "Total number of PingSIX compatibility validation errors by resource type",
+		},
+		[]string{"resource_type"},
+	)
+
+	// PingSIX sync write verification / external etcd failures counter
+	PingSIXSyncFailures = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "apisix_ingress_pingsix_sync_failures_total",
+			Help: "Total number of PingSIX sync failures by stage",
+		},
+		[]string{"stage"},
+	)
+
+	// PingSIX adapter/backend operations counter
+	PingSIXSyncs = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "apisix_ingress_pingsix_syncs_total",
+			Help: "Total number of PingSIX sync operations by backend and result",
+		},
+		[]string{"backend", "status"},
+	)
 )
 
 // init registers all metrics with the global prometheus registry
@@ -99,6 +126,9 @@ func init() {
 		ADCClientSyncDuration,
 		ADCClientSyncErrors,
 		StatusUpdateQueueLength,
+		PingSIXValidationErrors,
+		PingSIXSyncFailures,
+		PingSIXSyncs,
 	)
 }
 
@@ -122,6 +152,21 @@ func RecordClientSyncDuration(configName, status string, duration float64) {
 // status ADC answered with (0 when no response was received at all).
 func RecordClientSyncError(configName string, statusCode int) {
 	ADCClientSyncErrors.WithLabelValues(configName, strconv.Itoa(statusCode)).Inc()
+}
+
+func RecordPingSIXValidationError(resourceType string) {
+	if resourceType == "" {
+		resourceType = "unknown"
+	}
+	PingSIXValidationErrors.WithLabelValues(resourceType).Inc()
+}
+
+func RecordPingSIXSyncFailure(stage string) {
+	PingSIXSyncFailures.WithLabelValues(stage).Inc()
+}
+
+func RecordPingSIXSync(backend, status string) {
+	PingSIXSyncs.WithLabelValues(backend, status).Inc()
 }
 
 // UpdateStatusQueueLength updates the status update queue length gauge

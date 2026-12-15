@@ -18,6 +18,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,8 @@ import (
 
 	adctypes "github.com/apache/apisix-ingress-controller/api/adc"
 	"github.com/apache/apisix-ingress-controller/internal/adc/kine"
+	"github.com/apache/apisix-ingress-controller/internal/types"
+	pkgmetrics "github.com/apache/apisix-ingress-controller/pkg/metrics"
 )
 
 const (
@@ -71,18 +74,35 @@ func getConfig() (etcdAdapterAddr, apisixKeyPrefix string) {
 	if etcdAdapterAddr == "" {
 		etcdAdapterAddr = defaultEtcdAdapterAddr
 	}
-
-	apisixKeyPrefix = os.Getenv(envApisixKeyPrefix)
-	if apisixKeyPrefix == "" {
-		apisixKeyPrefix = defaultApisixKeyPrefix
-	}
-
+	apisixKeyPrefix = normalizeKeyPrefix(os.Getenv(envApisixKeyPrefix))
 	return
+}
+
+// normalizeKeyPrefix canonicalizes the etcd namespace to leading slash, no
+// trailing slash (except root) so keys never contain duplicate slashes.
+func normalizeKeyPrefix(raw string) string {
+	prefix := strings.TrimSpace(raw)
+	if prefix == "" {
+		prefix = defaultApisixKeyPrefix
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		prefix = "/" + prefix
+	}
+	prefix = strings.TrimRight(prefix, "/")
+	if prefix == "" {
+		return "/"
+	}
+	return prefix
+}
+
+func kineKey(prefix string, parts ...string) string {
+	base := strings.TrimRight(prefix, "/")
+	return base + "/" + strings.Join(parts, "/")
 }
 
 func syncBarrierKeyPath() string {
 	_, prefix := getConfig()
-	return fmt.Sprintf("%s/%s", strings.TrimRight(prefix, "/"), syncBarrierKey)
+	return kineKey(prefix, syncBarrierKey)
 }
 
 // dialEndpoint converts a listen address into a client dial target.
@@ -125,6 +145,11 @@ type KindExecutor struct {
 	cancel    context.CancelFunc
 	serveDone chan struct{}
 	endpoint  string
+	// externalCfg is non-nil when PINGSIX_ETCD_ENDPOINTS selects an external
+	// etcd store instead of the embedded in-process adapter.
+	externalCfg   *externalEtcdConfig
+	external      *externalEtcdWriter
+	statusChecker *pingSIXStatusChecker
 
 	running        atomic.Bool
 	syncedOnce     atomic.Bool
@@ -139,10 +164,20 @@ func NewKindExecutor(log logr.Logger) (*KindExecutor, error) {
 		return nil, fmt.Errorf("failed to create cache: %w", err)
 	}
 
+	externalCfg, err := loadExternalEtcdConfig()
+	if err != nil {
+		return nil, err
+	}
+	statusChecker, err := newPingSIXStatusCheckerFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	return &KindExecutor{
-		log:    log,
-		cache:  cache,
-		differ: kine.NewDiffer(cache),
+		log:           log,
+		cache:         cache,
+		differ:        kine.NewDiffer(cache),
+		externalCfg:   externalCfg,
+		statusChecker: statusChecker,
 	}, nil
 }
 
@@ -152,6 +187,24 @@ func (e *KindExecutor) EnsureStarted() error {
 	e.mu.Lock()
 	if e.running.Load() {
 		e.mu.Unlock()
+		return nil
+	}
+	if e.externalCfg != nil {
+		e.mu.Unlock()
+		writer, err := newExternalEtcdWriter(e.log, e.externalCfg)
+		if err != nil {
+			return err
+		}
+		e.mu.Lock()
+		if e.running.Load() {
+			e.mu.Unlock()
+			_ = writer.Close()
+			return nil
+		}
+		e.external = writer
+		e.running.Store(true)
+		e.mu.Unlock()
+		e.log.Info("external pingsix etcd backend started", "endpoints", len(e.externalCfg.endpoints), "prefix", e.externalCfg.prefix)
 		return nil
 	}
 
@@ -275,6 +328,14 @@ func (e *KindExecutor) Close(ctx context.Context) error {
 	e.running.Store(false)
 	e.markerCreated.Store(false)
 
+	if e.external != nil {
+		external := e.external
+		e.external = nil
+		if err := external.Close(); err != nil {
+			e.log.Error(err, "failed to close external etcd client")
+		}
+	}
+
 	if e.cancel != nil {
 		e.cancel()
 		e.cancel = nil
@@ -314,13 +375,28 @@ func (e *KindExecutor) Close(ctx context.Context) error {
 	return nil
 }
 
+// UsesExternalEtcd reports whether this executor writes to an external etcd
+// instead of serving the embedded in-process adapter endpoint.
+func (e *KindExecutor) UsesExternalEtcd() bool {
+	return e.externalCfg != nil
+}
+
 // MarkSynced records that at least one successful sync completed.
 func (e *KindExecutor) MarkSynced() {
 	e.syncedOnce.Store(true)
 }
 
-// Healthy returns true only when the adapter is running and has synced once.
+// Healthy returns true only when the backend is running and has synced once.
+// The external-etcd backend additionally probes reachability (cached), since
+// its etcd can die independently of this process while the in-process flags
+// would keep reporting healthy forever.
 func (e *KindExecutor) Healthy() bool {
+	if e.externalCfg != nil {
+		e.mu.Lock()
+		ext := e.external
+		e.mu.Unlock()
+		return e.running.Load() && e.syncedOnce.Load() && ext != nil && ext.healthy()
+	}
 	return e.running.Load() && e.syncedOnce.Load()
 }
 
@@ -351,14 +427,79 @@ func (e *KindExecutor) Execute(ctx context.Context, _ adctypes.Config, resources
 // It intentionally does NOT call EnsureStarted, because the admission webhook
 // owns its own Client/KindExecutor; starting an adapter here would collide on
 // ETCD_ADAPTER_ADDR on the leader pod or start an empty adapter on followers.
-func (e *KindExecutor) Validate(_ context.Context, _ adctypes.Config, resources *adctypes.Resources, _ map[string]string, _ []string) error {
+func (e *KindExecutor) Validate(_ context.Context, config adctypes.Config, resources *adctypes.Resources, _ map[string]string, _ []string) error {
 	if resources == nil {
 		return nil
 	}
+	if verr := kine.ValidateResourcesForPingSIX(resources); verr != nil {
+		return validationError(config.Name, verr)
+	}
 	if _, err := kine.TransferResources(resources); err != nil {
-		return fmt.Errorf("failed to transfer resources for validation: %w", err)
+		return transferValidationError(config.Name, err)
 	}
 	return nil
+}
+
+func validationError(name string, verr *kine.PingSIXValidationError) types.ADCValidationError {
+	details := make([]types.ADCValidationDetail, 0, len(verr.Issues))
+	for _, issue := range verr.Issues {
+		pkgmetrics.RecordPingSIXValidationError(issue.ResourceType)
+		details = append(details, types.ADCValidationDetail{
+			ResourceType: issue.ResourceType,
+			ResourceName: firstNonEmpty(issue.ResourceName, issue.ResourceID),
+			Message:      issue.Message,
+		})
+	}
+	return types.ADCValidationError{
+		Name: name,
+		FailedErrors: []types.ADCValidationServerAddrError{{
+			ServerAddr:       "pingsix",
+			Err:              verr.Error(),
+			ValidationErrors: details,
+		}},
+	}
+}
+
+func transferValidationError(name string, err error) types.ADCValidationError {
+	return types.ADCValidationError{
+		Name: name,
+		FailedErrors: []types.ADCValidationServerAddrError{{
+			ServerAddr: "pingsix",
+			Err:        err.Error(),
+			ValidationErrors: []types.ADCValidationDetail{{
+				Message: err.Error(),
+			}},
+		}},
+	}
+}
+
+func executionValidationError(verr *kine.PingSIXValidationError) types.ADCExecutionServerAddrError {
+	failed := make([]adctypes.SyncStatus, 0, len(verr.Issues))
+	for _, issue := range verr.Issues {
+		pkgmetrics.RecordPingSIXValidationError(issue.ResourceType)
+		failed = append(failed, adctypes.SyncStatus{
+			Event: adctypes.StatusEvent{
+				ResourceType: issue.ResourceType,
+				ResourceID:   issue.ResourceID,
+				ResourceName: firstNonEmpty(issue.ResourceName, issue.ResourceID),
+			},
+			Reason: issue.Message,
+		})
+	}
+	return types.ADCExecutionServerAddrError{
+		ServerAddr:     "pingsix",
+		Err:            verr.Error(),
+		FailedStatuses: failed,
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Resources, labels map[string]string, adcTypes []string) error {
@@ -372,14 +513,55 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 	cache := e.cache
 	serveDone := e.serveDone
 	e.mu.Unlock()
-	if ada == nil {
+	if ada == nil && e.externalCfg == nil {
 		return errors.New("etcd adapter is not started")
+	}
+
+	if verr := kine.ValidateResourcesForPingSIX(resources); verr != nil {
+		return executionValidationError(verr)
+	}
+
+	backendLabel := "embedded-adapter"
+	if e.externalCfg != nil {
+		backendLabel = "external-etcd"
 	}
 
 	e.log.V(1).Info("transferring ADC resources to Kine resources")
 	transferredResources, err := kine.TransferResources(resources)
 	if err != nil {
-		return fmt.Errorf("failed to transfer resources: %w", err)
+		pkgmetrics.RecordPingSIXSync(backendLabel, "failure")
+		pkgmetrics.RecordPingSIXSyncFailure("transfer")
+		return types.ADCExecutionServerAddrError{
+			ServerAddr: "pingsix",
+			Err:        fmt.Sprintf("failed to transfer resources: %v", err),
+		}
+	}
+	if e.externalCfg != nil {
+		e.mu.Lock()
+		ext := e.external
+		e.mu.Unlock()
+		if ext == nil {
+			return errors.New("external pingsix etcd backend is not started")
+		}
+		revision, err := ext.sync(ctx, transferredResources)
+		if err != nil {
+			pkgmetrics.RecordPingSIXSync("external-etcd", "failure")
+			pkgmetrics.RecordPingSIXSyncFailure("external-etcd")
+			return types.ADCExecutionServerAddrError{
+				ServerAddr: "pingsix",
+				Err:        fmt.Sprintf("external etcd sync failed: %v", err),
+			}
+		}
+		if err := e.waitForPingSIXPublished(ctx, revision); err != nil {
+			pkgmetrics.RecordPingSIXSync("external-etcd", "failure")
+			pkgmetrics.RecordPingSIXSyncFailure("publish-confirmation")
+			return types.ADCExecutionServerAddrError{
+				ServerAddr: "pingsix",
+				Err:        err.Error(),
+			}
+		}
+		pkgmetrics.RecordPingSIXSync("external-etcd", "success")
+		return nil
 	}
 
 	kineTypes := e.convertADCTypesToKineTypes(adcTypes)
@@ -391,6 +573,8 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 	}
 	events, err := differ.Diff(transferredResources, diffOpts)
 	if err != nil {
+		pkgmetrics.RecordPingSIXSync(backendLabel, "failure")
+		pkgmetrics.RecordPingSIXSyncFailure("diff")
 		return fmt.Errorf("failed to diff resources: %w", err)
 	}
 
@@ -426,17 +610,32 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 		return ctx.Err()
 	}
 
-	if err := e.waitForSyncBarrier(ctx, serveDone, endpoint, generation); err != nil {
+	barrierRevision, err := e.waitForSyncBarrier(ctx, serveDone, endpoint, generation)
+	if err != nil {
+		pkgmetrics.RecordPingSIXSync(backendLabel, "failure")
+		pkgmetrics.RecordPingSIXSyncFailure("barrier")
 		return fmt.Errorf("sync barrier failed: %w", err)
+	}
+	if err := e.verifyAppliedEvents(ctx, endpoint, events); err != nil {
+		pkgmetrics.RecordPingSIXSync(backendLabel, "failure")
+		pkgmetrics.RecordPingSIXSyncFailure("verification")
+		return fmt.Errorf("pingsix etcd adapter state verification failed: %w", err)
 	}
 
 	for _, event := range events {
 		if err := applyCacheChange(cache, event); err != nil {
+			pkgmetrics.RecordPingSIXSync(backendLabel, "failure")
+			pkgmetrics.RecordPingSIXSyncFailure("cache-apply")
 			e.log.Error(err, "failed to apply cache change after barrier", "event", event)
 			return fmt.Errorf("failed to apply cache change: %w", err)
 		}
 	}
-
+	if err := e.waitForPingSIXPublished(ctx, barrierRevision); err != nil {
+		pkgmetrics.RecordPingSIXSync("embedded-adapter", "failure")
+		pkgmetrics.RecordPingSIXSyncFailure("publish-confirmation")
+		return types.ADCExecutionServerAddrError{ServerAddr: "pingsix", Err: err.Error()}
+	}
+	pkgmetrics.RecordPingSIXSync("embedded-adapter", "success")
 	return nil
 }
 
@@ -447,6 +646,12 @@ func (e *KindExecutor) runKindSync(ctx context.Context, resources *adctypes.Reso
 func (e *KindExecutor) PublishSyncMarker(ctx context.Context) error {
 	if err := e.EnsureStarted(); err != nil {
 		return err
+	}
+	if e.externalCfg != nil {
+		// External etcd syncs commit the full graph per round directly to
+		// etcd (in bounded-size transactions); there is no in-process adapter
+		// consumption barrier to wait for.
+		return nil
 	}
 
 	e.syncMu.Lock()
@@ -477,7 +682,7 @@ func (e *KindExecutor) PublishSyncMarker(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	if err := e.waitForSyncBarrier(ctx, serveDone, endpoint, generation); err != nil {
+	if _, err := e.waitForSyncBarrier(ctx, serveDone, endpoint, generation); err != nil {
 		return fmt.Errorf("sync barrier failed: %w", err)
 	}
 	return nil
@@ -507,13 +712,13 @@ type syncBarrierValue struct {
 	Generation int64 `json:"generation"`
 }
 
-func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, serveDone <-chan struct{}, endpoint string, generation int64) error {
+func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, serveDone <-chan struct{}, endpoint string, generation int64) (int64, error) {
 	barrierCtx, cancel := context.WithTimeout(ctx, markerBarrierTimeout)
 	defer cancel()
 
 	cli, err := e.newEtcdClient(endpoint)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() {
 		if err := cli.Close(); err != nil {
@@ -534,19 +739,107 @@ func (e *KindExecutor) waitForSyncBarrier(ctx context.Context, serveDone <-chan 
 			if jsonErr := json.Unmarshal(resp.Kvs[0].Value, &marker); jsonErr == nil {
 				if marker.Generation >= generation {
 					e.log.V(1).Info("sync barrier passed", "generation", generation)
-					return nil
+					var revision int64
+					if resp.Header != nil {
+						revision = resp.Header.Revision
+					}
+					return revision, nil
 				}
 			}
 		}
 
 		select {
 		case <-serveDone:
-			return errors.New("etcd adapter stopped while waiting for sync barrier")
+			return 0, errors.New("etcd adapter stopped while waiting for sync barrier")
 		case <-barrierCtx.Done():
-			return fmt.Errorf("timed out waiting for sync barrier generation %d: %w", generation, barrierCtx.Err())
+			return 0, fmt.Errorf("timed out waiting for sync barrier generation %d: %w", generation, barrierCtx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+func (e *KindExecutor) waitForPingSIXPublished(ctx context.Context, revision int64) error {
+	if e.statusChecker == nil {
+		return nil
+	}
+	return e.statusChecker.waitObserved(ctx, revision)
+}
+
+func (e *KindExecutor) verifyAppliedEvents(ctx context.Context, endpoint string, events []kine.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+	cli, err := e.newEtcdClient(endpoint)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cli.Close() }()
+
+	_, prefix := getConfig()
+	verifyCtx, cancel := context.WithTimeout(ctx, markerBarrierTimeout)
+	defer cancel()
+
+	check := func(event kine.Event, got []byte, present bool) error {
+		key := kineKey(prefix, string(event.ResourceType), event.ResourceID)
+		switch event.Type {
+		case kine.EventTypeCreate, kine.EventTypeUpdate:
+			expected, err := json.Marshal(event.NewValue)
+			if err != nil {
+				return fmt.Errorf("marshal expected value for %s: %w", key, err)
+			}
+			if !present {
+				return fmt.Errorf("key %s missing after sync", key)
+			}
+			if !bytes.Equal(got, expected) {
+				return fmt.Errorf("key %s value differs after sync", key)
+			}
+		case kine.EventTypeDelete:
+			if present {
+				return fmt.Errorf("key %s still present after delete", key)
+			}
+		}
+		return nil
+	}
+
+	// Small batches read back only the touched keys; large batches (initial
+	// sync of a big graph) use one prefix scan instead of thousands of reads.
+	// The prefix scan is O(graph size), which is why it is not the default.
+	const perKeyVerifyThreshold = 64
+	if len(events) <= perKeyVerifyThreshold {
+		for _, event := range events {
+			key := kineKey(prefix, string(event.ResourceType), event.ResourceID)
+			resp, err := cli.Get(verifyCtx, key)
+			if err != nil {
+				return fmt.Errorf("read back etcd adapter state for %s: %w", key, err)
+			}
+			var got []byte
+			present := len(resp.Kvs) > 0
+			if present {
+				got = resp.Kvs[0].Value
+			}
+			if err := check(event, got, present); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	resp, err := cli.Get(verifyCtx, kineKey(prefix, ""), clientv3.WithPrefix())
+	if err != nil {
+		return fmt.Errorf("read back etcd adapter state: %w", err)
+	}
+	actual := make(map[string][]byte, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		actual[string(kv.Key)] = kv.Value
+	}
+	for _, event := range events {
+		key := kineKey(prefix, string(event.ResourceType), event.ResourceID)
+		got, present := actual[key]
+		if err := check(event, got, present); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // convertADCTypesToKineTypes converts ADC resource types to Kine resource types
@@ -594,16 +887,18 @@ func applyCacheChange(cache kine.Cache, event kine.Event) error {
 
 func (e *KindExecutor) convertToAdapterEvent(event kine.Event) (*adapter.Event, error) {
 	_, apisixKeyPrefix := getConfig()
-	key := fmt.Sprintf("%s/%s/%s", apisixKeyPrefix, event.ResourceType, event.ResourceID)
+	key := kineKey(apisixKeyPrefix, string(event.ResourceType), event.ResourceID)
 
 	adapterEvent := &adapter.Event{
 		Key: key,
 	}
 
 	switch event.Type {
-	case kine.EventTypeCreate:
-		adapterEvent.Type = adapter.EventAdd
-	case kine.EventTypeUpdate:
+	case kine.EventTypeCreate, kine.EventTypeUpdate:
+		// The adapter's update handler falls back to create when the key is
+		// missing, which makes it an idempotent upsert. Using it for creates
+		// too means a retried sync after a partial apply converges instead of
+		// being silently ignored by the adapter's add handler.
 		adapterEvent.Type = adapter.EventUpdate
 	case kine.EventTypeDelete:
 		adapterEvent.Type = adapter.EventDelete

@@ -340,29 +340,28 @@ func TestSortEvents(t *testing.T) {
 
 	sortEvents(events)
 
-	// Verify order
-	// DELETE events first (Route -> Service -> SSL)
-	if events[0].Type != EventTypeDelete || events[0].ResourceType != ResourceTypeRoute {
-		t.Errorf("expected DELETE Route first, got %v %v", events[0].Type, events[0].ResourceType)
+	// CREATE events first in dependency order (SSL -> Service -> Route)
+	if events[0].Type != EventTypeCreate || events[0].ResourceType != ResourceTypeSSL {
+		t.Errorf("expected CREATE SSL first, got %v %v", events[0].Type, events[0].ResourceType)
 	}
-	if events[1].Type != EventTypeDelete || events[1].ResourceType != ResourceTypeService {
-		t.Errorf("expected DELETE Service second, got %v %v", events[1].Type, events[1].ResourceType)
+	if events[1].Type != EventTypeCreate || events[1].ResourceType != ResourceTypeService {
+		t.Errorf("expected CREATE Service second, got %v %v", events[1].Type, events[1].ResourceType)
 	}
-
-	// UPDATE events in the middle
-	if events[2].Type != EventTypeUpdate {
-		t.Errorf("expected UPDATE event in middle, got %v", events[2].Type)
+	if events[2].Type != EventTypeCreate || events[2].ResourceType != ResourceTypeRoute {
+		t.Errorf("expected CREATE Route third, got %v %v", events[2].Type, events[2].ResourceType)
 	}
 
-	// CREATE events last (SSL -> Service -> Route)
-	if events[3].Type != EventTypeCreate || events[3].ResourceType != ResourceTypeSSL {
-		t.Errorf("expected CREATE SSL, got %v %v", events[3].Type, events[3].ResourceType)
+	// UPDATE in the middle
+	if events[3].Type != EventTypeUpdate {
+		t.Errorf("expected UPDATE event in middle, got %v", events[3].Type)
 	}
-	if events[4].Type != EventTypeCreate || events[4].ResourceType != ResourceTypeService {
-		t.Errorf("expected CREATE Service, got %v %v", events[4].Type, events[4].ResourceType)
+
+	// DELETE last (Route -> Service)
+	if events[4].Type != EventTypeDelete || events[4].ResourceType != ResourceTypeRoute {
+		t.Errorf("expected DELETE Route before Service, got %v %v", events[4].Type, events[4].ResourceType)
 	}
-	if events[5].Type != EventTypeCreate || events[5].ResourceType != ResourceTypeRoute {
-		t.Errorf("expected CREATE Route last, got %v %v", events[5].Type, events[5].ResourceType)
+	if events[5].Type != EventTypeDelete || events[5].ResourceType != ResourceTypeService {
+		t.Errorf("expected DELETE Service last, got %v %v", events[5].Type, events[5].ResourceType)
 	}
 }
 
@@ -384,46 +383,33 @@ func TestSortEventsWithUpstream(t *testing.T) {
 
 	sortEvents(events)
 
-	// Verify DELETE events order: Route -> Service -> Upstream -> SSL -> GlobalRule
-	if events[0].Type != EventTypeDelete || events[0].ResourceType != ResourceTypeRoute {
-		t.Errorf("expected DELETE Route first, got %v %v", events[0].Type, events[0].ResourceType)
+	// CREATE events: GlobalRule -> SSL -> Upstream -> Service -> Route
+	wantCreate := []ResourceType{
+		ResourceTypeGlobalRule, ResourceTypeSSL, ResourceTypeUpstream,
+		ResourceTypeService, ResourceTypeRoute,
 	}
-	if events[1].Type != EventTypeDelete || events[1].ResourceType != ResourceTypeService {
-		t.Errorf("expected DELETE Service, got %v %v", events[1].Type, events[1].ResourceType)
+	for i, want := range wantCreate {
+		if events[i].Type != EventTypeCreate || events[i].ResourceType != want {
+			t.Errorf("create[%d] = %v %v, want CREATE %v", i, events[i].Type, events[i].ResourceType, want)
+		}
 	}
-	if events[2].Type != EventTypeDelete || events[2].ResourceType != ResourceTypeUpstream {
-		t.Errorf("expected DELETE Upstream, got %v %v", events[2].Type, events[2].ResourceType)
+	// UPDATE events: Upstream -> Route
+	if events[5].Type != EventTypeUpdate || events[5].ResourceType != ResourceTypeUpstream {
+		t.Errorf("expected UPDATE Upstream before Route, got %v %v", events[5].Type, events[5].ResourceType)
 	}
-	if events[3].Type != EventTypeDelete || events[3].ResourceType != ResourceTypeSSL {
-		t.Errorf("expected DELETE SSL, got %v %v", events[3].Type, events[3].ResourceType)
+	if events[6].Type != EventTypeUpdate || events[6].ResourceType != ResourceTypeRoute {
+		t.Errorf("expected UPDATE Route, got %v %v", events[6].Type, events[6].ResourceType)
 	}
-	if events[4].Type != EventTypeDelete || events[4].ResourceType != ResourceTypeGlobalRule {
-		t.Errorf("expected DELETE GlobalRule, got %v %v", events[4].Type, events[4].ResourceType)
+	// DELETE events last: Route -> Service -> Upstream -> SSL -> GlobalRule
+	wantDelete := []ResourceType{
+		ResourceTypeRoute, ResourceTypeService, ResourceTypeUpstream,
+		ResourceTypeSSL, ResourceTypeGlobalRule,
 	}
-
-	// Verify UPDATE events order: Route -> Service -> Upstream (same as DELETE)
-	if events[5].Type != EventTypeUpdate || events[5].ResourceType != ResourceTypeRoute {
-		t.Errorf("expected UPDATE Route, got %v %v", events[5].Type, events[5].ResourceType)
-	}
-	if events[6].Type != EventTypeUpdate || events[6].ResourceType != ResourceTypeUpstream {
-		t.Errorf("expected UPDATE Upstream, got %v %v", events[6].Type, events[6].ResourceType)
-	}
-
-	// Verify CREATE events order: GlobalRule -> SSL -> Upstream -> Service -> Route
-	if events[7].Type != EventTypeCreate || events[7].ResourceType != ResourceTypeGlobalRule {
-		t.Errorf("expected CREATE GlobalRule, got %v %v", events[7].Type, events[7].ResourceType)
-	}
-	if events[8].Type != EventTypeCreate || events[8].ResourceType != ResourceTypeSSL {
-		t.Errorf("expected CREATE SSL, got %v %v", events[8].Type, events[8].ResourceType)
-	}
-	if events[9].Type != EventTypeCreate || events[9].ResourceType != ResourceTypeUpstream {
-		t.Errorf("expected CREATE Upstream, got %v %v", events[9].Type, events[9].ResourceType)
-	}
-	if events[10].Type != EventTypeCreate || events[10].ResourceType != ResourceTypeService {
-		t.Errorf("expected CREATE Service, got %v %v", events[10].Type, events[10].ResourceType)
-	}
-	if events[11].Type != EventTypeCreate || events[11].ResourceType != ResourceTypeRoute {
-		t.Errorf("expected CREATE Route last, got %v %v", events[11].Type, events[11].ResourceType)
+	for i, want := range wantDelete {
+		idx := 7 + i
+		if events[idx].Type != EventTypeDelete || events[idx].ResourceType != want {
+			t.Errorf("delete[%d] = %v %v, want DELETE %v", i, events[idx].Type, events[idx].ResourceType, want)
+		}
 	}
 }
 

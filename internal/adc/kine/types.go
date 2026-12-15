@@ -1,14 +1,18 @@
 package kine
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
 	"regexp"
+	"sort"
+	"strconv"
 
 	"github.com/apache/apisix-ingress-controller/api/adc"
 )
 
 // NODE_KEY_REGEX for validating node keys
-var NODE_KEY_REGEX = regexp.MustCompile(`^[a-zA-Z0-9\.\-_:]+$`)
+var NODE_KEY_REGEX = regexp.MustCompile(`^[a-zA-Z0-9\.\-_:\[\]]+$`)
 
 // Method represents HTTP methods
 type Method string
@@ -156,21 +160,167 @@ func (r *Route) GetPriority() uint32 {
 	return r.Priority
 }
 
+// Nodes is the legacy map form of upstream nodes kept for cache/deepcopy
+// compatibility. Wire encoding uses the canonical list form accepted by
+// PingSIX (see Upstream.MarshalJSON) so node priorities and IPv6 addresses
+// are preserved.
+type Nodes map[string]uint32
+
+// PingSIXNode is the canonical PingSIX upstream node list entry.
+type PingSIXNode struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Weight   uint32 `json:"weight"`
+	Priority int8   `json:"priority,omitempty"`
+}
+
+// UpstreamTLS is PingSIX's upstream mTLS client certificate pair.
+type UpstreamTLS struct {
+	ClientCert string `json:"client_cert"`
+	ClientKey  string `json:"client_key"`
+}
+
 // Upstream represents an APISIX upstream
 type Upstream struct {
 	adc.Metadata `json:",inline"`
 
-	Retries      *uint32           `json:"retries,omitempty"`
-	RetryTimeout *uint64           `json:"retry_timeout,omitempty"`
-	Timeout      *Timeout          `json:"timeout,omitempty"`
-	Nodes        map[string]uint32 `json:"nodes"`
-	Type         SelectionType     `json:"type,omitempty"`
-	Checks       *HealthCheck      `json:"checks,omitempty"`
-	HashOn       UpstreamHashOn    `json:"hash_on,omitempty"`
-	Key          string            `json:"key,omitempty"`
-	Scheme       UpstreamScheme    `json:"scheme,omitempty"`
-	PassHost     UpstreamPassHost  `json:"pass_host,omitempty"`
-	UpstreamHost *string           `json:"upstream_host,omitempty"`
+	Retries      *uint32          `json:"retries,omitempty"`
+	RetryTimeout *uint64          `json:"retry_timeout,omitempty"`
+	Timeout      *Timeout         `json:"timeout,omitempty"`
+	Nodes        Nodes            `json:"-"`
+	NodePriority map[string]int8  `json:"-"`
+	Type         SelectionType    `json:"type,omitempty"`
+	Checks       *HealthCheck     `json:"checks,omitempty"`
+	HashOn       UpstreamHashOn   `json:"hash_on,omitempty"`
+	Key          string           `json:"key,omitempty"`
+	Scheme       UpstreamScheme   `json:"scheme,omitempty"`
+	PassHost     UpstreamPassHost `json:"pass_host,omitempty"`
+	UpstreamHost *string          `json:"upstream_host,omitempty"`
+	TLS          *UpstreamTLS     `json:"tls,omitempty"`
+}
+
+// MarshalJSON emits the canonical PingSIX list-form nodes while keeping the
+// remaining fields identical to the struct wire shape.
+func (u Upstream) MarshalJSON() ([]byte, error) {
+	type upstreamJSON struct {
+		adc.Metadata
+		Retries      *uint32          `json:"retries,omitempty"`
+		RetryTimeout *uint64          `json:"retry_timeout,omitempty"`
+		Timeout      *Timeout         `json:"timeout,omitempty"`
+		Nodes        []PingSIXNode    `json:"nodes"`
+		Type         SelectionType    `json:"type,omitempty"`
+		Checks       *HealthCheck     `json:"checks,omitempty"`
+		HashOn       UpstreamHashOn   `json:"hash_on,omitempty"`
+		Key          string           `json:"key,omitempty"`
+		Scheme       UpstreamScheme   `json:"scheme,omitempty"`
+		PassHost     UpstreamPassHost `json:"pass_host,omitempty"`
+		UpstreamHost *string          `json:"upstream_host,omitempty"`
+		TLS          *UpstreamTLS     `json:"tls,omitempty"`
+	}
+	nodes := make([]PingSIXNode, 0, len(u.Nodes))
+	keys := make([]string, 0, len(u.Nodes))
+	for key := range u.Nodes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		host, port, err := splitNodeKey(key)
+		if err != nil {
+			return nil, fmt.Errorf("invalid upstream node key %q: %w", key, err)
+		}
+		nodes = append(nodes, PingSIXNode{
+			Host:     host,
+			Port:     port,
+			Weight:   u.Nodes[key],
+			Priority: u.NodePriority[key],
+		})
+	}
+	return json.Marshal(upstreamJSON{
+		Metadata:     u.Metadata,
+		Retries:      u.Retries,
+		RetryTimeout: u.RetryTimeout,
+		Timeout:      u.Timeout,
+		Nodes:        nodes,
+		Type:         u.Type,
+		Checks:       u.Checks,
+		HashOn:       u.HashOn,
+		Key:          u.Key,
+		Scheme:       u.Scheme,
+		PassHost:     u.PassHost,
+		UpstreamHost: u.UpstreamHost,
+		TLS:          u.TLS,
+	})
+}
+
+// UnmarshalJSON is the symmetric counterpart of MarshalJSON: it decodes the
+// canonical list-form nodes back into the map representation the cache and
+// differ work with, so a round trip through JSON loses neither weights nor
+// priorities. Without it the map fields (tagged `json:"-"`) would silently
+// decode as empty.
+func (u *Upstream) UnmarshalJSON(data []byte) error {
+	type upstreamJSON struct {
+		adc.Metadata
+		Retries      *uint32          `json:"retries,omitempty"`
+		RetryTimeout *uint64          `json:"retry_timeout,omitempty"`
+		Timeout      *Timeout         `json:"timeout,omitempty"`
+		Nodes        []PingSIXNode    `json:"nodes"`
+		Type         SelectionType    `json:"type,omitempty"`
+		Checks       *HealthCheck     `json:"checks,omitempty"`
+		HashOn       UpstreamHashOn   `json:"hash_on,omitempty"`
+		Key          string           `json:"key,omitempty"`
+		Scheme       UpstreamScheme   `json:"scheme,omitempty"`
+		PassHost     UpstreamPassHost `json:"pass_host,omitempty"`
+		UpstreamHost *string          `json:"upstream_host,omitempty"`
+		TLS          *UpstreamTLS     `json:"tls,omitempty"`
+	}
+	var decoded upstreamJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var nodes Nodes
+	var priorities map[string]int8
+	if len(decoded.Nodes) > 0 {
+		nodes = make(Nodes, len(decoded.Nodes))
+		for _, n := range decoded.Nodes {
+			key := net.JoinHostPort(n.Host, strconv.Itoa(n.Port))
+			nodes[key] = n.Weight
+			if n.Priority != 0 {
+				if priorities == nil {
+					priorities = make(map[string]int8)
+				}
+				priorities[key] = n.Priority
+			}
+		}
+	}
+	*u = Upstream{
+		Metadata:     decoded.Metadata,
+		Retries:      decoded.Retries,
+		RetryTimeout: decoded.RetryTimeout,
+		Timeout:      decoded.Timeout,
+		Nodes:        nodes,
+		NodePriority: priorities,
+		Type:         decoded.Type,
+		Checks:       decoded.Checks,
+		HashOn:       decoded.HashOn,
+		Key:          decoded.Key,
+		Scheme:       decoded.Scheme,
+		PassHost:     decoded.PassHost,
+		UpstreamHost: decoded.UpstreamHost,
+		TLS:          decoded.TLS,
+	}
+	return nil
+}
+
+func splitNodeKey(key string) (string, int, error) {
+	host, portStr, err := net.SplitHostPort(key)
+	if err != nil {
+		return "", 0, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid port: %w", err)
+	}
+	return host, port, nil
 }
 
 // Validate validates the Upstream
@@ -183,6 +333,9 @@ func (u *Upstream) Validate() error {
 	for key := range u.Nodes {
 		if !NODE_KEY_REGEX.MatchString(key) {
 			return fmt.Errorf("invalid node key: %s", key)
+		}
+		if _, _, err := splitNodeKey(key); err != nil {
+			return fmt.Errorf("invalid node key %s: %w", key, err)
 		}
 	}
 

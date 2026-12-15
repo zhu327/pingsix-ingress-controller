@@ -23,8 +23,11 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -107,6 +110,16 @@ type apisixProvider struct {
 	log    logr.Logger
 
 	etcdServingLabeled bool
+	started            atomic.Bool
+
+	// pingSIXGraphPushed records that this process has successfully pushed a
+	// merged PingSIX graph (non-empty, or an explicitly cleared empty one);
+	// pingSIXGraphEmpty records that the last pushed graph was that cleared
+	// empty one. Both are only touched from syncPingSIX while holding
+	// syncLocks["pingsix"], which serializes merged syncs with
+	// immediate-deletion syncs, so they need no separate lock.
+	pingSIXGraphPushed bool
+	pingSIXGraphEmpty  bool
 	// healthyFn overrides client.Healthy in tests when non-nil.
 	healthyFn func() bool
 }
@@ -136,7 +149,7 @@ func New(log logr.Logger, updater status.Updater, readier readiness.ReadinessMan
 		syncLocks:        newKeyedMutex(),
 		standaloneSyncer: adcclient.NewStandaloneSyncer(cli, logger),
 		Options:          o,
-		translator:       translator.NewTranslator(log, o.ListenerPortMatchMode),
+		translator:       translator.NewTranslatorForProvider(log, o.ListenerPortMatchMode, o.DefaultBackendMode),
 		updater:          updater,
 		readier:          readier,
 		syncCh:           make(chan struct{}, 1),
@@ -282,7 +295,13 @@ func (d *apisixProvider) Delete(ctx context.Context, obj client.Object) error {
 	// Push deletions immediately even when the deleted resource was the last
 	// source of a config and no scheduled sync will pick it up.
 	if immediateSync {
-		d.syncEvictedConfigsNow(ctx, removed)
+		if d.isPingSIX() {
+			if err := d.sync(ctx); err != nil {
+				d.log.Error(err, "failed to sync deleted config")
+			}
+		} else {
+			d.syncEvictedConfigsNow(ctx, removed)
+		}
 		return nil
 	}
 	// Syncing pushes the whole store to every data plane. Objects this controller never
@@ -528,7 +547,7 @@ func (d *apisixProvider) syncEvictedConfigsNow(
 func (d *apisixProvider) buildConfig(tctx *provider.TranslateContext, nnk types.NamespacedNameKind) (map[types.NamespacedNameKind]adctypes.Config, error) {
 	configs := make(map[types.NamespacedNameKind]adctypes.Config, len(tctx.ResourceParentRefs[nnk]))
 	for _, gp := range tctx.GatewayProxies {
-		config, err := d.translator.TranslateGatewayProxyToConfig(tctx, &gp, d.DefaultResolveEndpoints)
+		config, err := d.translator.TranslateGatewayProxyToConfigForProvider(tctx, &gp, d.DefaultResolveEndpoints, d.DefaultBackendMode)
 		if err != nil {
 			return nil, err
 		}
@@ -538,6 +557,7 @@ func (d *apisixProvider) buildConfig(tctx *provider.TranslateContext, nnk types.
 }
 
 func (d *apisixProvider) Start(ctx context.Context) error {
+	d.started.Store(true)
 	// Start only runs once this pod has won the election. Start leader-only
 	// backends (the embedded etcd adapter in pingsix mode) before anything
 	// can sync against them; a no-op for the HTTP ADC executor.
@@ -556,10 +576,14 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 	d.readier.WaitReady(ctx, 5*time.Minute)
 	d.log.Info("Ready detected, starting sync loop")
 
+	retrier := common.NewRetrier(common.NewExponentialBackoff(RetryBaseDelay, RetryMaxDelay))
+
 	// Immediate first sync so the etcd adapter is populated before we advertise
-	// ourselves via the etcd-serving label / readyz.
+	// ourselves via the etcd-serving label / readyz. A failure must enter the
+	// retry loop immediately instead of waiting for the hourly sync period.
 	if err := d.sync(ctx); err != nil {
 		d.log.Error(err, "initial sync failed")
+		retrier.Next()
 	} else {
 		d.promoteEtcdServing(ctx)
 	}
@@ -575,14 +599,34 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(syncPeriod)
 	defer ticker.Stop()
-
-	retrier := common.NewRetrier(common.NewExponentialBackoff(RetryBaseDelay, RetryMaxDelay))
+	healthTicker := time.NewTicker(10 * time.Second)
+	defer healthTicker.Stop()
+	// Edge-trigger for the health watch below: notify once when the backend
+	// turns unhealthy, then stay quiet until it recovers. Notifying on every
+	// tick would cap the retrier's exponential backoff at the tick interval.
+	unhealthyNotified := false
 
 	for {
 		select {
 		case <-d.syncCh:
 		case <-ticker.C:
 		case <-retrier.C():
+		case <-healthTicker.C:
+			if d.isPingSIX() {
+				if healthy := d.backendHealthy(); !healthy && !unhealthyNotified {
+					unhealthyNotified = true
+					if d.etcdServingLabeled {
+						d.log.Info("pingsix backend unhealthy; removing etcd-serving label and scheduling resync")
+						d.demoteEtcdServing(ctx)
+					} else {
+						d.log.Info("pingsix backend unhealthy; scheduling resync")
+					}
+					d.syncNotify()
+				} else if healthy {
+					unhealthyNotified = false
+				}
+			}
+			continue
 		case <-ctx.Done():
 			retrier.Reset()
 			d.demoteEtcdServing(context.Background())
@@ -604,6 +648,157 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 	}
 }
 
+func (d *apisixProvider) isPingSIX() bool {
+	return d.DefaultBackendMode == adcclient.BackendPingSIX
+}
+
+// pingSIXMergedSyncName labels the single merged-graph push that represents
+// every GatewayProxy config in pingsix mode. Using one synthetic name (rather
+// than whichever config sorts first) keeps sync metrics honest; per-config
+// status attribution is restored by execErrsForConfig at fan-out time.
+const pingSIXMergedSyncName = "pingsix-merged"
+
+func mergePingSIXResources(merged, add *adctypes.Resources) error {
+	if add == nil {
+		return nil
+	}
+	merged.Services = append(merged.Services, add.Services...)
+	merged.SSLs = append(merged.SSLs, add.SSLs...)
+	merged.Consumers = append(merged.Consumers, add.Consumers...)
+	merged.ConsumerGroups = append(merged.ConsumerGroups, add.ConsumerGroups...)
+	if len(add.GlobalRules) > 0 {
+		if merged.GlobalRules == nil {
+			merged.GlobalRules = make(adctypes.GlobalRule)
+		}
+		for name, cfg := range add.GlobalRules {
+			if existing, ok := merged.GlobalRules[name]; ok && !reflect.DeepEqual(existing, cfg) {
+				return fmt.Errorf("global rule plugin %q is configured differently by multiple GatewayProxies", name)
+			}
+			merged.GlobalRules[name] = cfg
+		}
+	}
+	if len(add.PluginMetadata) > 0 {
+		if merged.PluginMetadata == nil {
+			merged.PluginMetadata = make(adctypes.PluginMetadata)
+		}
+		for name, cfg := range add.PluginMetadata {
+			if existing, ok := merged.PluginMetadata[name]; ok && !reflect.DeepEqual(existing, cfg) {
+				return fmt.Errorf("plugin_metadata %q is configured differently by multiple GatewayProxies", name)
+			}
+			merged.PluginMetadata[name] = cfg
+		}
+	}
+	return nil
+}
+
+// syncPingSIX pushes the union of every GatewayProxy config as one graph.
+// PingSIX has a single configuration store per data plane, so syncing each
+// config separately would make each round delete the previous config's
+// resources.
+func (d *apisixProvider) syncPingSIX(ctx context.Context) error {
+	configMap := d.configManager.List()
+	configs := make([]adctypes.Config, 0, len(configMap))
+	for _, cfg := range configMap {
+		configs = append(configs, cfg)
+	}
+	sort.Slice(configs, func(i, j int) bool { return configs[i].Name < configs[j].Name })
+
+	// Serialize the merged read+push with immediate-deletion syncs. Taking the
+	// lock before the empty-config check also serializes the graph-state flags
+	// below against a concurrent merged sync.
+	unlock := d.syncLocks.Lock("pingsix")
+	defer unlock()
+
+	if len(configs) == 0 {
+		if !d.pingSIXGraphPushed || d.pingSIXGraphEmpty {
+			// Cold start (or the graph is already cleared): do not touch the
+			// store. Pushing an empty graph here would wipe a pre-existing
+			// external-etcd graph on every leader restart that happens to sync
+			// before the first GatewayProxy reconcile lands.
+			if err := d.client.PublishSyncMarker(ctx); err != nil {
+				return fmt.Errorf("publish sync barrier: %w", err)
+			}
+			d.client.MarkSynced()
+			return nil
+		}
+		// The last GatewayProxy went away after a successful merged sync:
+		// push the empty graph so its resources are actually removed from the
+		// data plane instead of being served forever.
+		execErrs := d.pushConfig(ctx, adcclient.SyncInput{
+			Name:      pingSIXMergedSyncName,
+			Config:    adctypes.Config{Name: pingSIXMergedSyncName, BackendType: adcclient.BackendPingSIX},
+			Resources: &adctypes.Resources{},
+		})
+		if len(execErrs.Errors) > 0 {
+			return execErrs
+		}
+		d.pingSIXGraphEmpty = true
+		d.client.MarkSynced()
+		return nil
+	}
+
+	d.Lock()
+	merged := &adctypes.Resources{}
+	var mergeErr error
+	for _, cfg := range configs {
+		resources, err := d.store.GetResources(cfg.Name)
+		if err != nil {
+			mergeErr = fmt.Errorf("failed to get resources from store for config %s: %w", cfg.Name, err)
+			break
+		}
+		if err := mergePingSIXResources(merged, resources); err != nil {
+			mergeErr = err
+			break
+		}
+	}
+	d.Unlock()
+
+	results := map[string]types.ADCExecutionErrors{}
+	if mergeErr != nil {
+		for _, cfg := range configs {
+			results[cfg.Name] = types.ADCExecutionErrors{Errors: []types.ADCExecutionError{
+				toADCExecutionError(cfg.Name, types.ADCExecutionServerAddrError{
+					ServerAddr: "pingsix",
+					Err:        mergeErr.Error(),
+				}),
+			}}
+		}
+		d.updateStatusFromSyncResults(ctx, results)
+		return mergeErr
+	}
+
+	execErrs := d.pushConfig(ctx, adcclient.SyncInput{
+		Name:      pingSIXMergedSyncName,
+		Config:    adctypes.Config{Name: pingSIXMergedSyncName, BackendType: adcclient.BackendPingSIX},
+		Resources: merged,
+	})
+	for _, cfg := range configs {
+		results[cfg.Name] = execErrsForConfig(execErrs, cfg.Name)
+	}
+	d.updateStatusFromSyncResults(ctx, results)
+	if len(execErrs.Errors) > 0 {
+		return execErrs
+	}
+	d.pingSIXGraphPushed = true
+	d.pingSIXGraphEmpty = false
+	d.client.MarkSynced()
+	return nil
+}
+
+// execErrsForConfig re-labels a merged-graph push result with one GatewayProxy
+// config's name, so every config's status reflects the same whole-graph
+// outcome under its own identity.
+func execErrsForConfig(src types.ADCExecutionErrors, configName string) types.ADCExecutionErrors {
+	out := types.ADCExecutionErrors{
+		Errors: make([]types.ADCExecutionError, 0, len(src.Errors)),
+	}
+	for _, e := range src.Errors {
+		e.Name = configName
+		out.Errors = append(out.Errors, e)
+	}
+	return out
+}
+
 // sync pushes every GatewayProxy AIC currently knows about, config by config, each one's
 // current resource snapshot is only read once syncConfigNow actually holds that
 // cacheKey's lock, so a slow round can never push a snapshot that was already stale by
@@ -614,6 +809,9 @@ func (d *apisixProvider) Start(ctx context.Context) error {
 // logged here rather than silently treated as either outcome; see
 // updateStatusFromSyncResults for what results feeds into.
 func (d *apisixProvider) sync(ctx context.Context) error {
+	if d.isPingSIX() {
+		return d.syncPingSIX(ctx)
+	}
 	configs := d.configManager.List()
 
 	results := map[string]types.ADCExecutionErrors{}
@@ -665,7 +863,7 @@ func (d *apisixProvider) backendHealthy() bool {
 }
 
 func (d *apisixProvider) promoteEtcdServing(ctx context.Context) {
-	if d.etcdServingLabeled || !d.backendHealthy() {
+	if d.etcdServingLabeled || !d.backendHealthy() || d.client.UsesExternalEtcd() {
 		return
 	}
 	if err := d.setEtcdServingLabel(ctx, true); err != nil {
@@ -676,6 +874,9 @@ func (d *apisixProvider) promoteEtcdServing(ctx context.Context) {
 }
 
 func (d *apisixProvider) demoteEtcdServing(ctx context.Context) {
+	if d.client.UsesExternalEtcd() {
+		return
+	}
 	if err := d.setEtcdServingLabel(ctx, false); err != nil {
 		d.log.Error(err, "failed to demote etcd-serving label; will retry")
 		// Keep etcdServingLabeled true so subsequent demote attempts continue.
@@ -685,8 +886,14 @@ func (d *apisixProvider) demoteEtcdServing(ctx context.Context) {
 }
 
 // Healthy returns whether the provider's ADC client is healthy. It backs the
-// manager's provider readiness check.
+// manager's provider readiness check. Non-leader replicas of the pingsix
+// provider never run Start; they must stay Ready so Deployment rollouts and
+// follower availability work, with leader-only traffic gated by the
+// etcd-serving pod label instead.
 func (d *apisixProvider) Healthy() bool {
+	if d.isPingSIX() && !d.started.Load() {
+		return true
+	}
 	return d.backendHealthy()
 }
 
@@ -703,7 +910,7 @@ func (d *apisixProvider) NeedLeaderElection() bool {
 
 // updateConfigForGatewayProxy update config for all referrers of the GatewayProxy
 func (d *apisixProvider) updateConfigForGatewayProxy(tctx *provider.TranslateContext, gp *v1alpha1.GatewayProxy) error {
-	config, err := d.translator.TranslateGatewayProxyToConfig(tctx, gp, d.DefaultResolveEndpoints)
+	config, err := d.translator.TranslateGatewayProxyToConfigForProvider(tctx, gp, d.DefaultResolveEndpoints, d.DefaultBackendMode)
 	if err != nil {
 		return err
 	}

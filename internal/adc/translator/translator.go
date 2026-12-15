@@ -29,6 +29,10 @@ import (
 type Translator struct {
 	Log                   logr.Logger
 	ListenerPortMatchMode config.ListenerPortMatchMode
+	// PingSIX narrows translator output to what the PingSIX data plane can
+	// represent (for example compressing Gateway API's wider route priority
+	// bitfield into PingSIX's u32 priority).
+	PingSIX bool
 }
 
 // normalizeMode resolves an unset or unrecognised mode to the default. Emitting a
@@ -49,6 +53,12 @@ func NewTranslator(log logr.Logger, mode config.ListenerPortMatchMode) *Translat
 		Log:                   log.WithName("translator"),
 		ListenerPortMatchMode: normalizeMode(mode),
 	}
+}
+
+func NewTranslatorForProvider(log logr.Logger, mode config.ListenerPortMatchMode, providerType string) *Translator {
+	tr := NewTranslator(log, mode)
+	tr.PingSIX = providerType == "pingsix"
+	return tr
 }
 
 // collectServerPortMatchPorts returns the hostname-less listener ports, which is

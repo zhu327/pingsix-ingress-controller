@@ -1,8 +1,10 @@
 package kine
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -497,22 +499,12 @@ func areGlobalRulesEqual(a, b *GlobalRule) bool {
 	return cmp.Equal(a, b)
 }
 
-// sortEvents sorts events by execution order
-// Order:
-// 1. DELETE events (reverse dependency order: Route -> Service -> Upstream -> SSL -> GlobalRule)
-// 2. UPDATE events (same as DELETE order: Route -> Service -> Upstream -> SSL -> GlobalRule)
-// 3. CREATE events (forward dependency order: GlobalRule -> SSL -> Upstream -> Service -> Route)
+// sortEvents sorts events by execution order so an event batch never strands
+// a reference in the middle of the batch:
+// 1. CREATE events in dependency order (GlobalRule -> SSL -> Upstream -> Service -> Route)
+// 2. UPDATE events in dependency order (Upstream -> Service -> Route -> SSL -> GlobalRule)
+// 3. DELETE events last in reverse dependency order (Route -> Service -> Upstream -> SSL -> GlobalRule)
 func sortEvents(events []Event) {
-	// Define order priority for each resource type
-	// DELETE and UPDATE use the same order (reverse dependency order)
-	deleteUpdateOrder := map[ResourceType]int{
-		ResourceTypeRoute:      0,
-		ResourceTypeService:    1,
-		ResourceTypeUpstream:   2,
-		ResourceTypeSSL:        3,
-		ResourceTypeGlobalRule: 4,
-	}
-
 	createOrder := map[ResourceType]int{
 		ResourceTypeGlobalRule: 0,
 		ResourceTypeSSL:        1,
@@ -520,44 +512,128 @@ func sortEvents(events []Event) {
 		ResourceTypeService:    3,
 		ResourceTypeRoute:      4,
 	}
+	updateOrder := map[ResourceType]int{
+		ResourceTypeUpstream:   0,
+		ResourceTypeService:    1,
+		ResourceTypeRoute:      2,
+		ResourceTypeSSL:        3,
+		ResourceTypeGlobalRule: 4,
+	}
+	deleteOrder := map[ResourceType]int{
+		ResourceTypeRoute:      0,
+		ResourceTypeService:    1,
+		ResourceTypeUpstream:   2,
+		ResourceTypeSSL:        3,
+		ResourceTypeGlobalRule: 4,
+	}
 
-	sort.Slice(events, func(i, j int) bool {
+	sort.SliceStable(events, func(i, j int) bool {
 		ei, ej := events[i], events[j]
-
-		// First sort by event type: DELETE < UPDATE < CREATE
 		if ei.Type != ej.Type {
 			return eventTypePriority(ei.Type) < eventTypePriority(ej.Type)
 		}
-
-		// Within same event type, sort by resource type
-		if ei.Type == EventTypeDelete || ei.Type == EventTypeUpdate {
-			return deleteUpdateOrder[ei.ResourceType] < deleteUpdateOrder[ej.ResourceType]
-		}
-		if ei.Type == EventTypeCreate {
+		switch ei.Type {
+		case EventTypeCreate:
 			return createOrder[ei.ResourceType] < createOrder[ej.ResourceType]
+		case EventTypeUpdate:
+			return updateOrder[ei.ResourceType] < updateOrder[ej.ResourceType]
+		case EventTypeDelete:
+			return deleteOrder[ei.ResourceType] < deleteOrder[ej.ResourceType]
+		default:
+			return false
 		}
-
-		// Default: maintain original order (stable sort)
-		return false
 	})
 }
 
 // eventTypePriority returns the priority of an event type
 func eventTypePriority(et EventType) int {
 	switch et {
-	case EventTypeDelete:
+	case EventTypeCreate:
 		return 0
 	case EventTypeUpdate:
 		return 1
-	case EventTypeCreate:
+	case EventTypeDelete:
 		return 2
 	default:
 		return 3
 	}
 }
 
-// TransferResources converts ADC resources to Kine resources
+// MarshalTransferredResources serializes a transferred graph into logical
+// kind/id keys (e.g. "routes/<id>") and the exact JSON bytes PingSIX reads.
+func MarshalTransferredResources(resources *TransferredResources) (map[string][]byte, error) {
+	values := map[string][]byte{}
+	add := func(kind ResourceType, id string, value any) error {
+		if id == "" {
+			return fmt.Errorf("%s resource has an empty id", kind)
+		}
+		if strings.Contains(id, "/") {
+			return fmt.Errorf("%s resource id %q must not contain '/'", kind, id)
+		}
+		key := string(kind) + "/" + id
+		if _, dup := values[key]; dup {
+			return fmt.Errorf("duplicate %s resource id %q", kind, id)
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return fmt.Errorf("marshal %s/%s: %w", kind, id, err)
+		}
+		values[key] = raw
+		return nil
+	}
+	if resources == nil {
+		return values, nil
+	}
+	for _, r := range resources.Routes {
+		if r != nil {
+			if err := add(ResourceTypeRoute, r.ID, r); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, s := range resources.Services {
+		if s != nil {
+			if err := add(ResourceTypeService, s.ID, s); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, u := range resources.Upstreams {
+		if u != nil {
+			if err := add(ResourceTypeUpstream, u.ID, u); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, s := range resources.SSLs {
+		if s != nil {
+			if err := add(ResourceTypeSSL, s.ID, s); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, g := range resources.GlobalRules {
+		if g != nil {
+			if err := add(ResourceTypeGlobalRule, g.ID, g); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return values, nil
+}
+
+// TransferResources converts ADC resources to Kine resources. Resources
+// PingSIX cannot represent fail closed instead of being silently ignored.
 func TransferResources(resources *adc.Resources) (*TransferredResources, error) {
+	if resources == nil {
+		return &TransferredResources{}, nil
+	}
+	if len(resources.Consumers) > 0 || len(resources.ConsumerGroups) > 0 {
+		return nil, fmt.Errorf("consumers/consumer groups are not supported by pingsix")
+	}
+	if len(resources.PluginMetadata) > 0 {
+		return nil, fmt.Errorf("plugin_metadata is not supported by pingsix")
+	}
 	result := &TransferredResources{}
 
 	// Transfer services (which includes routes and upstream)

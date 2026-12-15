@@ -322,8 +322,14 @@ func (t *Translator) TranslateGRPCRoute(tctx *provider.TranslateContext, grpcRou
 			route.ID = id.GenID(name)
 			route.Labels = labels
 
-			// Set the route priority
+			// Set the route priority. The shared PingSIX compression shifts
+			// right by 7, which for this bitfield (lowest field at bit 5)
+			// drops the lowest two rule-index bits; see
+			// compressPingSIXPriority for the trade-off.
 			priority := calculateGRPCRoutePriority(&match, ruleIndex, hosts)
+			if t.PingSIX {
+				priority = compressPingSIXPriority(priority)
+			}
 			route.Priority = ptr.To(int64(priority))
 
 			routes = append(routes, route)

@@ -55,7 +55,7 @@ func newADCAdmissionValidator(kubeClient client.Client, log logr.Logger) (*adcAd
 	return &adcAdmissionValidator{
 		kubeClient:             kubeClient,
 		client:                 cli,
-		translator:             adctranslator.NewTranslator(log, config.ControllerConfig.ListenerPortMatchMode),
+		translator:             adctranslator.NewTranslatorForProvider(log, config.ControllerConfig.ListenerPortMatchMode, string(config.ControllerConfig.ProviderConfig.Type)),
 		log:                    log.WithName("adc-validation"),
 		defaultResolveEndpoint: config.ControllerConfig.ProviderConfig.Type == config.ProviderTypeStandalone,
 	}, nil
@@ -190,7 +190,7 @@ func (v *adcAdmissionValidator) buildTask(ctx context.Context, obj client.Object
 func (v *adcAdmissionValidator) buildConfigs(tctx *provider.TranslateContext) (map[internaltypes.NamespacedNameKind]adctypes.Config, error) {
 	configs := make(map[internaltypes.NamespacedNameKind]adctypes.Config, len(tctx.GatewayProxies))
 	for key, gp := range tctx.GatewayProxies {
-		cfg, err := v.translator.TranslateGatewayProxyToConfig(tctx, &gp, v.defaultResolveEndpoint)
+		cfg, err := v.translator.TranslateGatewayProxyToConfigForProvider(tctx, &gp, v.defaultResolveEndpoint, string(config.ControllerConfig.ProviderConfig.Type))
 		if err != nil {
 			return nil, err
 		}
